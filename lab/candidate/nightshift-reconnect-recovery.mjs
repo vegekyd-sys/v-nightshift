@@ -8,7 +8,7 @@
 // This runs a private Gateway from the candidate runtime on a private copy of
 // shared VLab's Workboard database, grown to V's size by cloning VLab's real
 // Night Shift cards (their notes, labels, events, comments and attempts) onto a
-// bench board. It then connects the adapter from main (the baseline) and this
+// private copy of the "nightshift" board. It then connects the adapter from main (the baseline) and this
 // branch's adapter in turn and, for each, restarts the Gateway for real
 // (SIGTERM, start again) and times the read the restart pickup makes. While the
 // Gateway is down a few cards are changed in its database, to prove the
@@ -49,7 +49,13 @@ const RECENT_DONE = Number(process.env.NS_BENCH_RECENT_DONE ?? 380);
 const PAUSE_MS = Number(process.env.NS_BENCH_PAUSE_MS ?? 250);
 const ROUNDS = Number(process.env.NS_BENCH_ROUNDS ?? 2);
 const CHANGED_WHILE_DOWN = 40;
-const BOARD = "ns-recovery-bench";
+// Before the recovery read, probe the Gateway this long with nothing else
+// asking: how busy it is on its own right after it comes up.
+const IDLE_MS = Number(process.env.NS_BENCH_IDLE_MS ?? 20_000);
+// The native board takes a card's board from its automation metadata, so the
+// clones stay on "nightshift" (of the private copy, with its automation off).
+const BOARD = "nightshift";
+const log = (message) => console.error(`${new Date().toISOString()} ${message}`);
 
 const yamlDir = [path.join(runtimeDir, "openclaw", "node_modules", "yaml"), path.join(runtimeDir, "node_modules", "yaml")]
   .find((dir) => fs.existsSync(dir));
@@ -116,10 +122,8 @@ const benchCards = []; // { id, status }
   const columns = (table) => db.prepare(`PRAGMA table_info("${table}")`).all().map((row) => row.name);
   const childTables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'workboard_card_%'").all()
     .map((row) => row.name).filter((table) => columns(table).includes("card_id") && table !== "workboard_card_attachments");
-  const boardColumns = columns("workboard_boards");
-  db.prepare(`INSERT INTO workboard_boards (${boardColumns.join(",")}) SELECT ${boardColumns.map((c) =>
-    c === "id" ? "?" : ["automation_job_id", "orchestration_json", "default_workspace_json", "archived_at"].includes(c) ? "NULL" : c).join(",")}
-    FROM workboard_boards WHERE id = 'nightshift'`).run(BOARD);
+  // Nothing may start on the private board.
+  db.prepare("UPDATE workboard_boards SET automation_job_id = NULL, orchestration_json = NULL WHERE id = ?").run(BOARD);
   const cardColumns = columns("workboard_cards");
   let copies = 0;
   const clone = (statuses, count) => {
@@ -128,12 +132,12 @@ const benchCards = []; // { id, status }
       copies += 1;
       const suffix = `-b${copies}`;
       db.exec("DROP TABLE IF EXISTS temp.pick");
-      db.prepare(`CREATE TEMP TABLE pick AS SELECT id FROM workboard_cards WHERE board_id = 'nightshift' AND status IN (${statuses.map(() => "?").join(",")}) ORDER BY id LIMIT ?`)
+      db.prepare(`CREATE TEMP TABLE pick AS SELECT id FROM workboard_cards WHERE board_id = 'nightshift' AND id NOT LIKE '%-b%' AND status IN (${statuses.map(() => "?").join(",")}) ORDER BY id LIMIT ?`)
         .run(...statuses, count - made);
       const picked = db.prepare("SELECT count(*) AS n FROM temp.pick").get().n;
       assert(picked > 0, `no VLab Night Shift card has status ${statuses}`);
       db.prepare(`INSERT INTO workboard_cards (${cardColumns.join(",")}) SELECT ${cardColumns.map((c) =>
-        c === "id" ? `id || '${suffix}'` : c === "board_id" ? `'${BOARD}'` : c).join(",")}
+        c === "id" ? `id || '${suffix}'` : c).join(",")}
         FROM workboard_cards WHERE id IN (SELECT id FROM temp.pick)`).run();
       for (const table of childTables) {
         const cols = columns(table);
@@ -181,15 +185,23 @@ const pickupIds = [...runs.values()].flat().filter((run) => run.status === "bloc
 
 // ---- Gateway process ----
 const lines = [];
+// The Gateway logs every response with its own handling time:
+// "⇄ res ✓ workboard.cards.list 153ms conn=09d878fb…0391 id=…".
+const serverLists = [];
 let gateway;
 function startGateway() {
+  log("starting Gateway");
   gateway = spawn(process.execPath, ["--max-old-space-size=4096", `${dist}/index.js`, "gateway", "--port", String(port)], {
     env, stdio: ["ignore", "pipe", "pipe"],
   });
   for (const s of [gateway.stdout, gateway.stderr]) {
     s.setEncoding("utf8");
     s.on("data", (chunk) => {
-      for (const line of chunk.split(/\r?\n/u).filter(Boolean)) lines.push(line);
+      for (const line of chunk.split(/\r?\n/u).filter(Boolean)) {
+        lines.push(line);
+        const match = line.match(/workboard\.cards\.list (\d+)ms conn=(\S+)/u);
+        if (match) serverLists.push({ ms: Number(match[1]), conn: match[2] });
+      }
       if (lines.length > 5_000) lines.splice(0, lines.length - 5_000);
     });
   }
@@ -212,7 +224,7 @@ async function connectedBoot(adapter, label, notBoot = null) {
   return waitFor(async () => {
     if (gateway.exitCode !== null || gateway.signalCode !== null) throw new Error(`Gateway exited\n${redact(lines.slice(-30).join("\n"))}`);
     try {
-      await adapter.connect();
+      await Promise.race([adapter.connect(), sleep(5_000).then(() => { throw new Error("connect timeout"); })]);
       return adapter.connected && adapter.bootId && adapter.bootId !== notBoot ? adapter.bootId : null;
     } catch {
       return null;
@@ -246,6 +258,7 @@ const quantile = (values, q) => values.length ? Math.round(values.toSorted((a, b
 
 const result = { startedAt: new Date().toISOString(), seed: { cards: benchCards.length, unsettled: UNSETTLED, recentDone: RECENT_DONE, seedMs }, rounds: [] };
 let probe;
+let current = null;
 try {
   startGateway();
   // The probe never widens a read: its own reconnect recovery is empty.
@@ -263,14 +276,17 @@ try {
       ? { recoveryCardIds, readPauseMs: PAUSE_MS, reconnectRecoveryDelayMs: 0 }
       : { recoveryCardIds });
     await connectedBoot(adapter, `${name} connect`);
+    current = adapter;
+    log(`${name}: connected, start-up read`);
 
     // Start-up: the cache is filled once, as the service does when it starts.
     adapter.needsFullSnapshot = true;
     let started = performance.now();
     for (const card of await adapter.listCards({ cardIds: [] })) cache.set(card.id, card);
     const startup = { ...stats(calls), wallMs: Math.round(performance.now() - started) };
-    assert.equal(cache.size, benchCards.length, "start-up read missed bench cards");
+    assert.equal(cache.size, benchCards.length, `start-up read returned ${cache.size} of ${benchCards.length} bench cards`);
     calls.length = 0;
+    log(`${name}: start-up ${JSON.stringify(startup)}; restarting Gateway`);
 
     // The Gateway restarts; some unsettled cards change while it is down.
     gateway.kill("SIGTERM");
@@ -288,6 +304,7 @@ try {
       }
       db.close();
     }
+    log(`${name}: Gateway stopped, ${changed.size} cards changed`);
     const downAt = Date.now();
     startGateway();
     boot = await connectedBoot(adapter, `${name} reconnect`, boot);
@@ -295,8 +312,8 @@ try {
     await connectedBoot(probe, "probe reconnect");
     const readyMs = Date.now() - downAt;
 
-    // Other traffic: one single-card request every 200 ms while recovery reads.
-    const probeMs = [];
+    // Other traffic: one single-card request every 200 ms.
+    let probeMs = [];
     let probing = true;
     const probeLoop = (async () => {
       while (probing) {
@@ -306,10 +323,26 @@ try {
         await sleep(200);
       }
     })();
+    await sleep(IDLE_MS);
+    const idleProbe = probeMs;
+    probeMs = [];
     calls.length = 0;
+    const serverFrom = serverLists.length;
+    log(`${name}: reconnected after ${readyMs} ms, recovery read`);
     started = performance.now();
     const read = await adapter.listCards({ cardIds: pickupIds });
     const recovery = { ...stats(calls), wallMs: Math.round(performance.now() - started) };
+    // Gateway-side: the connection that made the most list requests is the adapter's.
+    const byConn = new Map();
+    for (const entry of serverLists.slice(serverFrom)) {
+      const sum = byConn.get(entry.conn) ?? { requests: 0, ms: 0, max: 0 };
+      sum.requests += 1; sum.ms += entry.ms; sum.max = Math.max(sum.max, entry.ms);
+      byConn.set(entry.conn, sum);
+    }
+    const server = [...byConn.values()].sort((a, b) => b.requests - a.requests)[0] ?? null;
+    recovery.gatewayRequests = server?.requests ?? null;
+    recovery.gatewayMs = server?.ms ?? null;
+    recovery.gatewayMaxMs = server?.max ?? null;
     probing = false;
     await probeLoop;
     for (const card of read) cache.set(card.id, card);
@@ -321,11 +354,13 @@ try {
     const changedSeen = [...changed].every(([id, status]) => cache.get(id)?.status === status);
     result.rounds.push({
       variant: name, startup, gatewayBackMs: readyMs, recovery,
+      idleProbe: { samples: idleProbe.length, p50Ms: quantile(idleProbe, 0.5), p95Ms: quantile(idleProbe, 0.95), maxMs: quantile(idleProbe, 1) },
       probe: { samples: probeMs.length, p50Ms: quantile(probeMs, 0.5), p95Ms: quantile(probeMs, 0.95), maxMs: quantile(probeMs, 1) },
       changedWhileDown: changed.size, changedSeen, staleAfterRecovery: stale.length,
     });
     await adapter.close();
-    console.error(JSON.stringify(result.rounds.at(-1)));
+    current = null;
+    log(JSON.stringify(result.rounds.at(-1)));
   }
   const by = (variant) => result.rounds.filter((r) => r.variant === variant);
   result.checks = {
@@ -338,6 +373,7 @@ try {
   result.error = redact(error.stack ?? error.message);
   result.gatewayTail = redact(lines.slice(-30).join("\n"));
 } finally {
+  await current?.close().catch(() => {});
   await probe?.close().catch(() => {});
   if (gateway && gateway.exitCode === null) {
     gateway.kill("SIGTERM");
@@ -345,4 +381,5 @@ try {
   }
 }
 console.log(JSON.stringify(result, null, 2));
-if (!result.ok) process.exitCode = 1;
+// A persistent client left reconnecting must not keep the candidate alive.
+process.exit(result.ok ? 0 : 1);
