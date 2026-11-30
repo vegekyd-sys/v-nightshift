@@ -165,7 +165,7 @@ test("occupied slots are not reported as starts when no task launched", async ()
   assert.equal(result.dispatched, 0);
 });
 
-import { instanceCardIds, visibleCardIds } from "../src/scheduler-pass.mjs";
+import { changeableCardIds, instanceCardIds, visibleCardIds } from "../src/scheduler-pass.mjs";
 
 test("project and visible card ids come from recorded runs, never from a board scan", () => {
   const runs = {
@@ -496,4 +496,53 @@ test("a manifest failure already reported is not recorded again", async () => {
   assert.equal(events.filter((event) => event.type === "content-items.import.failed").length, 1);
   assert.equal(first.warnings.length, 1);
   assert.equal(second.warnings.length, 1, "the board still shows the failure");
+});
+
+// V, 2026-11-29: the unarchived projects held about 30,000 cards, nearly all
+// done long ago, and a Gateway restart made Night Shift read every one back.
+test("after a reconnect only cards that can have moved are read back", () => {
+  const now = Date.parse("2026-11-29T12:00:00Z");
+  const recent = new Date(now - 10 * 60_000).toISOString();
+  const old = new Date(now - 3 * 24 * 3600_000).toISOString();
+  const runs = {
+    A: [
+      { cardId: "a-running", status: "running", updatedAt: old },
+      { cardId: "a-blocked", status: "blocked", updatedAt: old },
+      { cardId: "a-done-old", status: "done", updatedAt: old },
+      { cardId: "a-cancelled-old", status: "cancelled", updatedAt: old },
+      { cardId: "a-done-recent", status: "done", updatedAt: recent },
+      { cardId: "a-done-stale-cache", status: "done", updatedAt: old },
+      { cardId: "a-done-uncached", status: "done", updatedAt: old },
+    ],
+    CHILD: [{ cardId: "child-ready", status: "ready", updatedAt: old }, { cardId: "child-done", status: "done", updatedAt: old }],
+    B: [{ cardId: "b-done-old", status: "done", updatedAt: old }],
+    Z: [{ cardId: "z-running", status: "running", updatedAt: recent }],
+  };
+  const ledger = { A: ["approval-review", "approval-done", "approval-uncached", "a-done-old"], CHILD: [], B: [], Z: ["z-approval"] };
+  const store = {
+    listInstances: () => [{ id: "A", status: "active" }, { id: "B", status: "done" }, { id: "Z", status: "archived" }],
+    executionIds: (id) => (id === "A" ? ["A", "CHILD"] : [id]),
+    listStageRuns: (id) => runs[id] ?? [],
+    listContentItemRuns: () => [],
+    listActionCardIds: (id) => ledger[id] ?? [],
+  };
+  const cards = [
+    ...["a-done-old", "a-cancelled-old", "a-done-recent", "child-done", "b-done-old", "approval-done"].map((id) => ({ id, status: id.includes("cancelled") ? "cancelled" : "done" })),
+    { id: "a-running", status: "running" },
+    { id: "a-blocked", status: "blocked" },
+    { id: "a-done-stale-cache", status: "running" },
+    { id: "approval-review", status: "review" },
+    { id: "child-ready", status: "ready" },
+  ];
+  const ids = changeableCardIds(store, { cards, nowMs: now, recentMs: 3600_000 }).sort();
+  assert.deepEqual(ids, [
+    "a-blocked", "a-done-recent", "a-done-stale-cache", "a-done-uncached", "a-running",
+    "approval-review", "approval-uncached", "child-ready",
+  ]);
+  // Never wider than the start-up scope; with an empty cache nothing is known
+  // to be settled, so it is exactly the start-up scope.
+  const visible = visibleCardIds(store).sort();
+  for (const id of ids) assert.ok(visible.includes(id), id);
+  assert.deepEqual(changeableCardIds(store, { cards: [], nowMs: now }).sort(), visible);
+  assert.equal(visible.length, 13);
 });

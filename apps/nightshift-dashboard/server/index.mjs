@@ -7,7 +7,7 @@ import { projectTally } from "../client/src/stage-tasks.js";
 import { CardFingerprints } from "./card-fingerprints.mjs";
 import { clientTimingEvent } from "./client-timing.mjs";
 import { createContentItemsManifestSync } from "./content-items-manifest.mjs";
-import { runSchedulerPass, instanceCardIds, visibleCardIds } from "../../../packages/nightshift-core/src/scheduler-pass.mjs";
+import { runSchedulerPass, instanceCardIds, visibleCardIds, changeableCardIds } from "../../../packages/nightshift-core/src/scheduler-pass.mjs";
 import { tickWithFaultProjection } from "../../../packages/nightshift-core/src/scheduler-state.mjs";
 import { createCompletionUrlChecker } from "./completion-url.mjs";
 import { SchedulerCircuit } from "./scheduler-circuit.mjs";
@@ -141,10 +141,18 @@ const cardRefreshMinIntervalMs = positiveInteger(process.env.NIGHTSHIFT_CARD_REF
 const publicAuth = await loadPublicAuth(process.env.NIGHTSHIFT_BASIC_AUTH_FILE);
 await mkdir(dataDir, { recursive: true });
 const store = new NightShiftStore(join(dataDir, "nightshift.sqlite"));
+// After a reconnect or a failed mutation, settled runs this recent are still read back.
+const recoveryRecentMs = positiveInteger(process.env.NIGHTSHIFT_RECOVERY_RECENT_MS, 2 * 60 * 60_000, 7 * 24 * 60 * 60_000);
 const workboard = new WorkboardGatewayAdapter({
-  // Recovery after a failed Gateway mutation re-reads the projects this service
-  // can act on, instead of walking every archived card on the board.
-  recoveryCardIds: () => visibleCardIds(store),
+  // At start-up the cache is empty, so recovery reads every card of the
+  // projects this service can act on (never the archived ones). After a
+  // reconnect or a failed mutation it reads only the cards that may have moved.
+  recoveryCardIds: ({ scope } = {}) => scope === "changed"
+    ? changeableCardIds(store, { cards: cardCache, recentMs: recoveryRecentMs })
+    : visibleCardIds(store),
+  // The reconnect read waits out the same settle as the restart pickup: the
+  // Gateway is still busy starting, and Night Shift holds until then anyway.
+  reconnectRecoveryDelayMs: gatewayRestartSettleMs,
   board,
   startBurst: dispatchStartBurst,
   startIntervalMs: dispatchStartIntervalMs,

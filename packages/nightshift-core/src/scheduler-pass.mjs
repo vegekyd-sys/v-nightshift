@@ -217,6 +217,47 @@ export function instanceCardIds(store, instanceId) {
   return [...ids];
 }
 
+// Card statuses the native board never leaves on its own.
+const SETTLED_CARD = new Set(["done", "cancelled"]);
+// A settled run this recent is still read back after a reconnect, in case its
+// card was acted on around the restart.
+export const RECOVERY_RECENT_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Card IDs whose state may differ from what Night Shift last read: what a
+ * reconnect or a failed mutation has to read back. Of every card of every
+ * unarchived project (visibleCardIds) it keeps a card unless its run is
+ * settled (done/cancelled), that run has not changed for `recentMs`, and the
+ * cached card is settled too. A card the cache has never seen is kept.
+ *
+ * On V on 2026-11-29 the full set was about 30,000 cards, nearly all done long
+ * ago; reading it back after a Gateway restart took 153 requests and 34.8 s of
+ * the Gateway's main thread, while group messages waited two minutes.
+ */
+export function changeableCardIds(store, { cards = [], nowMs = Date.now(), recentMs = RECOVERY_RECENT_MS } = {}) {
+  const cached = new Map(cards.map((card) => [card.id, card]));
+  const cacheSettled = (id) => SETTLED_CARD.has(cached.get(id)?.status);
+  const ids = new Set();
+  for (const instance of store.listInstances()) {
+    if (instance.status === "archived") continue;
+    for (const id of (store.executionIds?.(instance.id) ?? [instance.id])) {
+      const runCardIds = new Set();
+      for (const run of [...store.listStageRuns(id), ...store.listContentItemRuns(id)]) {
+        if (typeof run.cardId !== "string" || !run.cardId) continue;
+        runCardIds.add(run.cardId);
+        const updatedMs = Date.parse(run.updatedAt ?? "");
+        const recent = !Number.isFinite(updatedMs) || nowMs - updatedMs < recentMs;
+        if (!SETTLED_RUN.has(run.status) || recent || !cacheSettled(run.cardId)) ids.add(run.cardId);
+      }
+      // Approval cards have no run: the cached card is all there is to go by.
+      for (const cardId of store.listActionCardIds?.(id) ?? []) {
+        if (!runCardIds.has(cardId) && !cacheSettled(cardId)) ids.add(cardId);
+      }
+    }
+  }
+  return [...ids];
+}
+
 // Card IDs of every project that is not archived. Archived projects keep
 // their cards on the native board, but no view or scheduler reads them
 // except an explicit governance listing.
