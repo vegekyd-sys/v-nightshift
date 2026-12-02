@@ -52,6 +52,8 @@ Night Shift starts new native cards only while the Gateway host has headroom, an
 | `NIGHTSHIFT_GATEWAY_GREEN_LATENCY_MS` / `_RED_LATENCY_MS` | 250 / 1000 | Worker status RPC latency that pauses growth or halves the target. |
 | `NIGHTSHIFT_CARD_REFRESH_MIN_INTERVAL_MS` | 30000 | An explicit `refresh=1` read younger than this is served from the cache. |
 | `NIGHTSHIFT_BOARD_READ_CHUNK` | 200 | Cards per scoped `workboard.cards.list` request. The Gateway client drops any frame over 25 MiB with close code 1006; at ~13 KB per card (≤36 KB) 200 cards stay near 7 MiB. |
+| `NIGHTSHIFT_BOARD_READ_PAUSE_MS` | 250 | Pause between the requests of one chunked read, so a long read never holds the Gateway's main thread back to back. `0` turns it off. |
+| `NIGHTSHIFT_RECOVERY_RECENT_MS` | 7200000 | After a reconnect or a failed mutation, a card whose run settled more recently than this is read back too. |
 | `NIGHTSHIFT_CARD_LABEL_MAX` | 40 | Longest card label the Gateway accepts. A content item id gets this minus `content-item:`. Raise it here once the Gateway's own limit is raised. |
 | `NIGHTSHIFT_SCHEDULER_RETRY_MIN_MS` / `_MAX_MS` | 10000 / 120000 | Backoff between retries after a failed scheduler pass. |
 | `NIGHTSHIFT_SCHEDULER_EVENT_MIN_INTERVAL_MS` | 5000 | Floor between event-driven scheduler passes. Raising it trades stage handoff latency for Gateway main-thread time; 15000 is a reasonable production setting. |
@@ -226,6 +228,8 @@ Such a card is blocked if it still shows running, then retried. It records `stag
 `/api/health` shows the whole state as `gatewayRestart`; `/api/overview` shows `gatewayRestart.status` (`up`, `holding`, `resuming`) for the board, plus what the last pickup did. A shutdown broadcast whose process never went away releases the hold after 5 minutes.
 
 Checked on VLab (candidate, 2026-09-30, `lab/candidate/nightshift-gateway-restart.mjs`) against a private Gateway with a real Workboard card whose Agent was running `sleep 900`: SIGUSR1 broadcast `shutdown` ("gateway restarting") and Night Shift held at once; the process took 5.5 minutes to exit and the run was recorded `cancelled` ("Subagent run killed."); after the new boot and the settle, the pickup put the card back to ready with no failure recorded. SIGTERM and SIGKILL were held through the dropped connection and found the new boot id.
+
+When the connection comes back, Night Shift also reads back the cards that may have changed while it was away, once the same settle has passed. It reads only those: cards whose run is not settled (`done`/`cancelled`), whose run settled in the last `NIGHTSHIFT_RECOVERY_RECENT_MS`, or whose last-read state was not settled. Cards done long ago are not read again; a failed mutation reads back the same set plus the card it touched, at once. Only when Night Shift itself starts does it read every card of every unarchived project, to fill its cache. Every chunked read pauses `NIGHTSHIFT_BOARD_READ_PAUSE_MS` between requests. On V on 2026-11-29 11:44 the reconnect read was every card of every unarchived project, about 30,000: 153 back-to-back requests held the Gateway's main thread for 34.8 s in the minutes after it came up, and a group message waited two minutes to reach the model. Read-only counts on 2026-11-30: 31,406 such cards, of which 1,460 may change.
 
 A run that is still in flight when the Gateway stops is always lost: the Gateway kills it during its drain and cannot wait for a produce run to finish. The resumed card runs its stage again from the start; a paid task already submitted is only read back.
 

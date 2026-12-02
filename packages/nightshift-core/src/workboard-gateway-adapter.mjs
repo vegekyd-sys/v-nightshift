@@ -16,12 +16,25 @@ export class WorkboardGatewayAdapter {
     rpcClientFactory = (options) => new PersistentGatewayRpcClient(options),
     rpcTimeoutMs = process.env.NIGHTSHIFT_GATEWAY_RPC_TIMEOUT_MS ?? 30_000,
     logBoardReads = process.env.NIGHTSHIFT_LOG_BOARD_READS === "1",
-    // Card IDs to re-read after a failed Gateway mutation. Without it, recovery
+    // Card IDs to re-read when the cache may be stale, called with
+    // { scope: "full" | "changed" }: "full" after this service starts (the cache
+    // is empty), "changed" after a reconnect or a failed mutation (the cache is
+    // right about every card that could not have moved). Without it, recovery
     // falls back to listing the whole board.
     recoveryCardIds = null,
     // Cards per scoped cards.list request. Production cards average ~13 KB and
     // reach ~36 KB serialized, so 200 stays near 7 MiB at worst.
     readChunkSize = process.env.NIGHTSHIFT_BOARD_READ_CHUNK ?? 200,
+    // Pause between the requests of one chunked read. Each cards.list of 200
+    // cards holds the Gateway's main thread for ~230 ms; back to back they left
+    // no gap for channel traffic (V, 2026-11-29: 153 requests, 34.8 s).
+    readPauseMs = process.env.NIGHTSHIFT_BOARD_READ_PAUSE_MS ?? 250,
+    // How long after a reconnect the recovery read waits. The Gateway that just
+    // came back is busy with its own start-up work for its first minute, and
+    // Night Shift holds scheduling for that long anyway. The service passes its
+    // NIGHTSHIFT_GATEWAY_RESTART_SETTLE_MS.
+    reconnectRecoveryDelayMs = 0,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     runner,
     startBurst = process.env.NIGHTSHIFT_DISPATCH_START_BURST ?? 3,
     startIntervalMs = process.env.NIGHTSHIFT_DISPATCH_START_INTERVAL_MS ?? 15_000,
@@ -38,6 +51,9 @@ export class WorkboardGatewayAdapter {
     this.logBoardReads = Boolean(logBoardReads);
     this.recoveryCardIds = typeof recoveryCardIds === "function" ? recoveryCardIds : null;
     this.readChunkSize = readChunk(readChunkSize);
+    this.readPauseMs = boundedMs(readPauseMs, "readPauseMs", 10_000);
+    this.reconnectRecoveryDelayMs = boundedMs(reconnectRecoveryDelayMs, "reconnectRecoveryDelayMs", 600_000);
+    this.sleep = sleep;
     this.runner = runner;
     this.startBurst = dispatchBurst(startBurst);
     this.startIntervalMs = dispatchInterval(startIntervalMs);
@@ -47,26 +63,62 @@ export class WorkboardGatewayAdapter {
     this.lifecycleListeners = new Set();
     this.rpcClient = null;
     this.rpcEventUnsubscribe = null;
-    this.needsFullSnapshot = false;
+    // A pending recovery read: { scope, notBefore, cardIds } or null. Each
+    // request replaces the object, so a read clears only the one it served.
+    this.recovery = null;
+    this.recoveryInFlight = null;
     // Session key -> model this process pinned on it with sessions.patch.
     this.pinnedSessionModels = new Map();
   }
 
+  // Kept for callers that only know "recover everything": true asks for the
+  // full scope, false drops whatever recovery is pending.
+  get needsFullSnapshot() {
+    return this.recovery !== null;
+  }
+
+  set needsFullSnapshot(value) {
+    if (value) this.requestRecovery("full");
+    else this.recovery = null;
+  }
+
+  // Merge a recovery request into the pending one: the wider scope and the
+  // earlier time win, and the named cards add up.
+  requestRecovery(scope, { cardIds = [], delayMs = 0 } = {}) {
+    const notBefore = this.now() + delayMs;
+    const pending = this.recovery;
+    this.recovery = {
+      scope: pending?.scope === "full" || scope === "full" ? "full" : "changed",
+      notBefore: pending ? Math.min(pending.notBefore, notBefore) : notBefore,
+      cardIds: uniqueCardIds([...(pending?.cardIds ?? []), ...cardIds]),
+    };
+  }
+
   async listCards({ cardIds } = {}) {
-    const recovering = this.needsFullSnapshot;
+    const recovery = this.recovery;
+    // One recovery read at a time: a caller arriving while it runs reads only
+    // its own scope instead of repeating the whole recovery beside it.
+    const recovering = recovery !== null && this.now() >= recovery.notBefore && this.recoveryInFlight !== recovery;
     let ids = Array.isArray(cardIds) ? uniqueCardIds(cardIds) : null;
     if (recovering) {
-      // A failed mutation can leave the cache stale for cards outside this
-      // caller's scope, so recovery widens the read. It widens to the projects
-      // the service can still act on, never to the whole board: production
-      // carried 2,386 cards of which the archived majority is never scheduled,
-      // and the failure that triggers recovery is usually a Gateway already
-      // under load. Observed on V at 03:00 on 2026-09-17, where a cards.list
-      // timeout was answered with a 2,386-card scan.
-      const scope = this.recoveryCardIds?.();
-      ids = Array.isArray(scope) ? uniqueCardIds([...(ids ?? []), ...scope]) : null;
+      // The cache may be stale for cards outside this caller's scope, so
+      // recovery widens the read. It widens to the projects the service can
+      // still act on, never to the whole board: production carried 2,386 cards
+      // of which the archived majority is never scheduled, and the failure that
+      // triggers recovery is usually a Gateway already under load. Observed on V
+      // at 03:00 on 2026-09-17, where a cards.list timeout was answered with a
+      // 2,386-card scan.
+      // After a reconnect or a failed mutation it widens only to the cards that
+      // could have moved: on V on 2026-11-29 the unarchived projects held about
+      // 30,000 cards, nearly all long done, and re-reading them after a Gateway
+      // restart held its main thread for 34.8 s while messages waited.
+      const scope = this.recoveryCardIds?.({ scope: recovery.scope });
+      ids = Array.isArray(scope) ? uniqueCardIds([...(ids ?? []), ...recovery.cardIds, ...scope]) : null;
     }
-    if (ids?.length === 0) return [];
+    if (ids?.length === 0) {
+      if (recovering && this.recovery === recovery) this.recovery = null;
+      return [];
+    }
     const started = this.now();
     // A scoped read is still one response. The startup and recovery scope is
     // every card of every unarchived project, and on V on 2026-09-24 that one
@@ -76,15 +128,23 @@ export class WorkboardGatewayAdapter {
     // projects a mature board holds.
     const chunks = ids ? chunk(ids, this.readChunkSize) : [null];
     const cards = [];
-    for (const cardIds of chunks) {
-      const result = await this.call("workboard.cards.list", { boardId: this.board, ...(cardIds ? { cardIds } : {}) });
-      cards.push(...(result.cards ?? []));
+    if (recovering) this.recoveryInFlight = recovery;
+    try {
+      for (const [index, cardIds] of chunks.entries()) {
+        // Yield the Gateway between requests so a long read never runs back to back.
+        if (index > 0 && this.readPauseMs > 0) await this.sleep(this.readPauseMs);
+        const result = await this.call("workboard.cards.list", { boardId: this.board, ...(cardIds ? { cardIds } : {}) });
+        cards.push(...(result.cards ?? []));
+      }
+    } finally {
+      if (recovering && this.recoveryInFlight === recovery) this.recoveryInFlight = null;
     }
-    if (recovering) this.needsFullSnapshot = false;
+    // A request made while this read ran is still pending.
+    if (recovering && this.recovery === recovery) this.recovery = null;
     // Every board read is an observable event so acceptance can prove that
     // no hot path lists the whole board.
     if (this.logBoardReads) {
-      console.error(JSON.stringify({ event: "board.read", scope: ids ? "ids" : "board", requested: ids?.length ?? null, returned: cards.length, requests: chunks.length, ms: Math.round(this.now() - started), recovering }));
+      console.error(JSON.stringify({ event: "board.read", scope: ids ? "ids" : "board", requested: ids?.length ?? null, returned: cards.length, requests: chunks.length, ms: Math.round(this.now() - started), recovering, recoveryScope: recovering ? recovery.scope : null }));
     }
     return cards;
   }
@@ -130,7 +190,7 @@ export class WorkboardGatewayAdapter {
       },
     };
     if (dryRun) return { action, payload, status: "planned" };
-    const recovering = this.needsFullSnapshot;
+    const recovery = this.recovery;
     try {
       const result = await this.call("workboard.cards.create", payload);
       return { action, card: result.card, status: "created" };
@@ -142,7 +202,7 @@ export class WorkboardGatewayAdapter {
       // Parents only draw lineage (Night Shift creates a card once its
       // dependencies are done), so the card is created without the full ones.
       // The board rolled the refused create back, so no recovery read is due.
-      this.needsFullSnapshot = recovering;
+      this.recovery = recovery;
       const full = new Set((await this.listCards({ cardIds: payload.parents }))
         .filter((parent) => dependencyLinkCount(parent) >= WORKBOARD_CARD_LINKS_LIMIT)
         .map((parent) => parent.id));
@@ -392,7 +452,10 @@ export class WorkboardGatewayAdapter {
     try {
       return await this.invoke(method, params);
     } catch (error) {
-      if (MUTATION_METHOD.test(method)) this.needsFullSnapshot = true;
+      if (MUTATION_METHOD.test(method)) {
+        const target = params?.id ?? params?.cardId;
+        this.requestRecovery("changed", { cardIds: typeof target === "string" && target ? [target] : [] });
+      }
       throw error;
     }
   }
@@ -463,7 +526,7 @@ export class WorkboardGatewayAdapter {
         }
       }
       if (event?.event !== "plugin.workboard.changed" && event?.event !== "nightshift.gateway.reconnected") return;
-      if (event.event === "nightshift.gateway.reconnected") this.needsFullSnapshot = true;
+      if (event.event === "nightshift.gateway.reconnected") this.requestRecovery("changed", { delayMs: this.reconnectRecoveryDelayMs });
       for (const listener of this.changeListeners) {
         try {
           listener(event.payload ?? {});
@@ -554,6 +617,14 @@ function readChunk(value) {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 2_000) {
     throw new Error("readChunkSize must be an integer between 1 and 2000");
+  }
+  return parsed;
+}
+
+function boundedMs(value, name, max) {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > max) {
+    throw new Error(`${name} must be an integer between 0 and ${max}`);
   }
   return parsed;
 }

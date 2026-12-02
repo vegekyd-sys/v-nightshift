@@ -384,6 +384,7 @@ test("a large scoped read goes out in bounded requests, never one oversized fram
   const adapter = new WorkboardGatewayAdapter({
     recoveryCardIds: () => Array.from({ length: 1_890 }, (_, index) => `visible-${index}`),
     readChunkSize: 200,
+    readPauseMs: 0,
   });
   adapter.call = async (method, params) => {
     assert.equal(method, "workboard.cards.list");
@@ -414,6 +415,154 @@ test("a large scoped read goes out in bounded requests, never one oversized fram
   adapter.needsFullSnapshot = false;
   await adapter.listCards({ cardIds: ["a", "b"] });
   assert.deepEqual(requested, [["a", "b"]]);
+});
+
+// V, 2026-11-29 11:44: after the Gateway restart Night Shift re-read every card
+// of every unarchived project, about 30,000, in 153 back-to-back cards.list
+// requests (34.8 s of the Gateway's main thread) while group messages waited
+// two minutes to reach the model.
+async function reconnectFixture({ delayMs = 60_000, pauseMs = 250 } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "nightshift-reconnect-"));
+  const configPath = join(dir, "openclaw.json");
+  await writeFile(configPath, JSON.stringify({ gateway: { auth: { token: "test-token" } } }));
+  let eventListener;
+  let clock = 1_000_000;
+  const requests = [];
+  const sleeps = [];
+  const scopes = [];
+  const adapter = new WorkboardGatewayAdapter({
+    configPath,
+    gatewayUrl: "ws://127.0.0.1:23793",
+    now: () => clock,
+    readChunkSize: 2,
+    readPauseMs: pauseMs,
+    reconnectRecoveryDelayMs: delayMs,
+    sleep: async (ms) => { sleeps.push({ ms, afterRequests: requests.length }); },
+    recoveryCardIds: ({ scope } = {}) => {
+      scopes.push(scope);
+      return scope === "changed" ? ["changing-1", "changing-2", "changing-3"]
+        : ["changing-1", "changing-2", "changing-3", "done-1", "done-2", "done-3", "done-4"];
+    },
+    rpcClientFactory: () => ({
+      connected: true,
+      async close() {},
+      async ensureConnected() {},
+      onEvent(listener) { eventListener = listener; return () => {}; },
+      async request(method, params) {
+        requests.push({ method, cardIds: params.cardIds ?? null });
+        return { cards: (params.cardIds ?? []).map((id) => ({ id })) };
+      },
+    }),
+  });
+  return {
+    adapter, requests, sleeps, scopes,
+    emit: (event) => eventListener(event),
+    advance: (ms) => { clock += ms; },
+  };
+}
+
+test("after a reconnect, recovery waits out the settle and reads only cards that can have moved", async () => {
+  const f = await reconnectFixture();
+  await f.adapter.connect();
+  f.emit({ event: "nightshift.gateway.reconnected", payload: { bootId: "boot-b" } });
+  assert.equal(f.adapter.needsFullSnapshot, true);
+  assert.equal(f.adapter.recovery.scope, "changed");
+
+  // Inside the settle window a caller reads its own cards and nothing more.
+  await f.adapter.listCards({ cardIds: ["scoped-1"] });
+  assert.deepEqual(f.requests.map((r) => r.cardIds), [["scoped-1"]]);
+  assert.deepEqual(f.scopes, [], "the recovery scope is not even computed before the settle");
+  assert.equal(f.adapter.needsFullSnapshot, true, "recovery stays pending through the settle");
+
+  f.advance(60_000);
+  f.requests.length = 0;
+  const cards = await f.adapter.listCards({ cardIds: ["scoped-1"] });
+  assert.deepEqual(f.scopes, ["changed"]);
+  assert.deepEqual(cards.map((card) => card.id), ["scoped-1", "changing-1", "changing-2", "changing-3"]);
+  assert.ok(!f.requests.flatMap((r) => r.cardIds).some((id) => id.startsWith("done-")), "settled cards are not re-read");
+  assert.equal(f.adapter.needsFullSnapshot, false, "one read serves the recovery");
+
+  f.requests.length = 0;
+  await f.adapter.listCards({ cardIds: ["scoped-1"] });
+  assert.deepEqual(f.requests.map((r) => r.cardIds), [["scoped-1"]]);
+});
+
+test("start-up recovery still reads every card of the unarchived projects", async () => {
+  const f = await reconnectFixture();
+  f.adapter.needsFullSnapshot = true;
+  const cards = await f.adapter.listCards({ cardIds: [] });
+  assert.deepEqual(f.scopes, ["full"]);
+  assert.equal(cards.length, 7);
+  // A reconnect while the full read is pending does not narrow it.
+  f.adapter.needsFullSnapshot = true;
+  f.adapter.requestRecovery("changed", { delayMs: 60_000 });
+  assert.equal(f.adapter.recovery.scope, "full");
+  assert.equal(f.adapter.recovery.notBefore, 1_000_000, "the earlier request keeps its time");
+});
+
+test("a chunked read pauses between requests, and a single request never waits", async () => {
+  const f = await reconnectFixture({ pauseMs: 300 });
+  f.adapter.needsFullSnapshot = true;
+  await f.adapter.listCards();
+  // 7 cards in chunks of 2: 4 requests, a pause before each but the first.
+  assert.equal(f.requests.length, 4);
+  assert.deepEqual(f.sleeps, [{ ms: 300, afterRequests: 1 }, { ms: 300, afterRequests: 2 }, { ms: 300, afterRequests: 3 }]);
+
+  f.sleeps.length = 0;
+  await f.adapter.listCards({ cardIds: ["a", "b"] });
+  assert.deepEqual(f.sleeps, []);
+
+  const none = await reconnectFixture({ pauseMs: 0 });
+  none.adapter.needsFullSnapshot = true;
+  await none.adapter.listCards();
+  assert.deepEqual(none.sleeps, [], "a pause of 0 turns pacing off");
+  assert.throws(() => new WorkboardGatewayAdapter({ readPauseMs: -1 }), /readPauseMs/);
+  assert.throws(() => new WorkboardGatewayAdapter({ reconnectRecoveryDelayMs: 700_000 }), /reconnectRecoveryDelayMs/);
+});
+
+test("a failed mutation recovers at once, with the card it touched even if that card looked settled", async () => {
+  const f = await reconnectFixture();
+  await f.adapter.connect();
+  f.adapter.rpcClient.request = async (method, params) => {
+    if (method === "workboard.cards.move") throw new Error("gateway request timeout for workboard.cards.move");
+    f.requests.push({ method, cardIds: params.cardIds ?? null });
+    return { cards: (params.cardIds ?? []).map((id) => ({ id })) };
+  };
+  await assert.rejects(f.adapter.moveCard("done-2", "ready"), /timeout/);
+  assert.deepEqual(f.adapter.recovery, { scope: "changed", notBefore: 1_000_000, cardIds: ["done-2"] });
+  const cards = await f.adapter.listCards({ cardIds: [] });
+  assert.deepEqual(f.scopes, ["changed"]);
+  assert.deepEqual(cards.map((card) => card.id), ["done-2", "changing-1", "changing-2", "changing-3"]);
+  assert.equal(f.adapter.needsFullSnapshot, false);
+
+  // A failed mutation during the reconnect settle brings the recovery forward.
+  f.emit({ event: "nightshift.gateway.reconnected", payload: { bootId: "boot-c" } });
+  assert.equal(f.adapter.recovery.notBefore, 1_060_000);
+  await assert.rejects(f.adapter.moveCard("done-3", "ready"), /timeout/);
+  assert.equal(f.adapter.recovery.notBefore, 1_000_000);
+  assert.deepEqual(f.adapter.recovery.cardIds, ["done-3"]);
+});
+
+test("only one recovery read runs at a time, and a request made during it is kept", async () => {
+  const f = await reconnectFixture({ pauseMs: 1 });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  f.adapter.sleep = async () => { await gate; };
+  f.adapter.needsFullSnapshot = true;
+  const first = f.adapter.listCards();
+  await new Promise((resolve) => setImmediate(resolve));
+  // A second caller meanwhile reads its own cards only.
+  await f.adapter.listCards({ cardIds: ["other-1"] });
+  assert.deepEqual(f.scopes, ["full"]);
+  assert.deepEqual(f.requests.at(-1).cardIds, ["other-1"]);
+  // A mutation fails while the recovery read is still out.
+  f.adapter.requestRecovery("changed", { cardIds: ["late-1"] });
+  release();
+  await first;
+  assert.equal(f.adapter.needsFullSnapshot, true, "the later request survives the earlier read");
+  const cards = await f.adapter.listCards({ cardIds: [] });
+  assert.ok(cards.some((card) => card.id === "late-1"));
+  assert.equal(f.adapter.needsFullSnapshot, false);
 });
 
 test("rejects a read chunk size that would reintroduce oversized frames", () => {
