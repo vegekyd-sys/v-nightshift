@@ -208,7 +208,10 @@ try {
   const allowed = guard.snapshot(0).availableStarts;
   assert(allowed > 0, "the guard never allowed a start");
   workboard.startWindowAt = null;
-  const started = await workboard.dispatch(Math.min(1, allowed), { cardIds: [created.card.id] });
+  // DeepSeek directly: VLab's default for this Agent is /vds (Codex), whose
+  // OpenAI login a private Gateway does not carry (candidate-stale-oauth).
+  const [card] = await workboard.listCards({ cardIds: [created.card.id] });
+  const started = await workboard.dispatch(Math.min(1, allowed), { cardIds: [created.card.id], cards: [card], model: "deepseek/deepseek-v4-flash" });
   guard.consumeStarts(started.started.length);
   assert.equal(started.started.length, 1, `the card did not start: ${JSON.stringify(started).slice(0, 400)}`);
   const { sessionKey, runId } = started.started[0];
