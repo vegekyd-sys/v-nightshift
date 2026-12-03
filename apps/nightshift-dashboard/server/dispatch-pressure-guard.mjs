@@ -5,6 +5,12 @@ export class DispatchPressureGuard {
     greenLatencyMs = 250,
     initialMaxActive = 3,
     maxActive = 36,
+    // How many start credits green probes may save up between scheduler
+    // passes. Each start is still paid for by one green probe; saving them
+    // lets a pass use what the probes since the last pass allowed. At one, a
+    // pass about every 20 s started at most one card: on V (2026-11-26..12-03)
+    // about one a minute, which at 15-minute cards holds the board near 16.
+    maxStartCredits = 1,
     minActive = 1,
     now = Date.now,
     redLatencyMs = 1_000,
@@ -34,6 +40,7 @@ export class DispatchPressureGuard {
     if (this.minActive > this.maxActive) throw new Error("minActive cannot exceed maxActive");
     this.targetMaxActive = clamp(positiveInteger(initialMaxActive, "initialMaxActive"), this.minActive, this.maxActive);
     this.samplesToGrow = positiveInteger(samplesToGrow, "samplesToGrow");
+    this.maxStartCredits = positiveInteger(maxStartCredits, "maxStartCredits");
     this.redCooldownMs = positiveInteger(redCooldownMs, "redCooldownMs");
     this.now = now;
     this.greenStreak = 0;
@@ -189,7 +196,11 @@ export class DispatchPressureGuard {
     if (!this.recoveringPressure && at >= this.holdUntilMs && normalizedRunning < this.targetMaxActive) {
       // One successful probe authorizes one cold start. A second start needs a
       // fresh probe so a burst cannot outrun the ordinary-Session SLO signal.
-      this.startCredits = Math.max(this.startCredits, 1);
+      // Credits from consecutive green probes are kept, up to maxStartCredits,
+      // for the next pass; any yellow, red or hold clears them, and so does a
+      // gap in probing (the service stops probing while nothing waits).
+      if (!continuous) this.startCredits = 0;
+      this.startCredits = Math.min(this.maxStartCredits, this.startCredits + 1);
     }
     this.lastProbe = {
       at: new Date(at).toISOString(), error: null, latencyMs: normalizedLatency, level: "green",
