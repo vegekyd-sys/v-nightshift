@@ -100,16 +100,31 @@ for (const name of ["DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]) 
 }
 
 const lines = [];
-const gateway = spawn(process.execPath, ["--max-old-space-size=4096", `${dist}/index.js`, "gateway", "--port", String(port)], {
-  env, stdio: ["ignore", "pipe", "pipe"],
-});
-for (const s of [gateway.stdout, gateway.stderr]) {
-  s.setEncoding("utf8");
-  s.on("data", (chunk) => {
-    for (const line of chunk.split(/\r?\n/u).filter(Boolean)) lines.push(line);
-    if (lines.length > 20_000) lines.splice(0, lines.length - 20_000);
+let gateway = null;
+let restartedForMigration = false;
+// The first start may install a configured plugin the candidate runtime lacks
+// (codex) and then refuses to report ready until it is started again.
+function startGateway() {
+  gateway = spawn(process.execPath, ["--max-old-space-size=4096", `${dist}/index.js`, "gateway", "--port", String(port)], {
+    env, stdio: ["ignore", "pipe", "pipe"],
   });
+  const child = gateway;
+  for (const s of [child.stdout, child.stderr]) {
+    s.setEncoding("utf8");
+    s.on("data", (chunk) => {
+      for (const line of chunk.split(/\r?\n/u).filter(Boolean)) {
+        lines.push(line);
+        if (!restartedForMigration && /refusing to report the gateway ready/u.test(line)) {
+          restartedForMigration = true;
+          child.once("exit", () => startGateway());
+          child.kill("SIGTERM");
+        }
+      }
+      if (lines.length > 20_000) lines.splice(0, lines.length - 20_000);
+    });
+  }
 }
+startGateway();
 
 const board = "nightshift-probe-candidate";
 const workboard = new WorkboardGatewayAdapter({
@@ -151,6 +166,7 @@ try {
     }
   }, 900_000, "the Gateway");
   result.gatewayReadyMs = Date.now() - Date.parse(result.startedAt);
+  result.gatewayRestartedForPluginMigration = restartedForMigration;
   // Let the cold Gateway settle, as Night Shift does after a restart.
   await sleep(30_000);
 
