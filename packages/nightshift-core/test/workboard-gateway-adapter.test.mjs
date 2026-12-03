@@ -284,19 +284,21 @@ test("defers without sleeping after three starts in a fifteen-second window", as
   assert.equal(resumed.started.length, 2);
 });
 
-test("measures admission latency without enumerating historical Sessions", async () => {
+test("measures the Gateway's main loop with an in-memory read, without the Worker pool", async () => {
   let now = 1_000;
   const adapter = new WorkboardGatewayAdapter({ now: () => now });
   const calls = [];
   adapter.call = async (method, params) => {
     calls.push({ method, params });
     now += 75;
-    return { maxActiveSessions: 45, pending: 0, workers: [{ activeCount: 2, queued: 0 }] };
+    return null;
   };
-  assert.equal(await adapter.probeGatewayLatency(), 75);
-  assert.deepEqual(calls, [{ method: "vlab.workers.status", params: {} }]);
+  assert.deepEqual(await adapter.probeGatewayCapacity(), { latencyMs: 75 });
+  assert.deepEqual(calls, [{ method: "last-heartbeat", params: {} }]);
+  // A Gateway that does not answer is an error the guard reads as red.
+  adapter.call = async () => { throw new Error("gateway request timeout for last-heartbeat"); };
+  await assert.rejects(adapter.probeGatewayCapacity(), /timeout/);
 });
-
 
 test("9.1 JSON errors on stdout become actionable summaries without exposing the Gateway token", async () => {
   const { gatewayRpcFailureDetail } = await import("../src/workboard-gateway-adapter.mjs");
@@ -321,19 +323,6 @@ test("an ambiguous create reconciles the board before scoped planning resumes", 
   assert.deepEqual(calls.at(-1).params.cardIds,['known']);
 });
 
-
-test("capacity probe includes foreground occupancy and fails closed on invalid telemetry", async () => {
-  const adapter = new WorkboardGatewayAdapter();
-  adapter.call = async method => {
-    assert.equal(method, "vlab.workers.status", "capacity checks must not scan Session history");
-    return { maxActiveSessions: 45, pending: 2, workers: [{ activeCount: 5, queued: 1 }, { activeCount: 3, queued: 0 }] };
-  };
-  assert.deepEqual((await adapter.probeGatewayCapacity()).workerPool, { capacity: 45, active: 8, queued: 3 });
-  for (const bad of [null, {}, { maxActiveSessions: 45, pending: 0, workers: [{ activeCount: 2 }] }]) {
-    adapter.call = async () => bad;
-    await assert.rejects(adapter.probeGatewayCapacity());
-  }
-});
 
 // On V at 03:00 on 2026-09-17 a cards.list timeout put the adapter into
 // recovery, and the next read scanned all 2,386 cards on a Gateway that was

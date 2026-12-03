@@ -168,7 +168,7 @@ test("a suspension that ends in a restart still waits for the new Gateway to set
 
 test("refused RPCs name a Gateway suspension or restart", () => {
   assert.equal(isGatewayRestartError(new Error("workboard.cards.list unavailable during gateway suspension")), true);
-  assert.equal(isGatewayRestartError("vlab.workers.status unavailable during gateway restart"), true);
+  assert.equal(isGatewayRestartError("last-heartbeat unavailable during gateway restart"), true);
   assert.equal(isGatewayRestartError(new Error("gateway timeout")), false);
 });
 

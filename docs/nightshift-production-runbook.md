@@ -33,12 +33,11 @@ Append `--code-only` for a release without a SQLite schema change. It skips the 
 
 ## Elastic admission
 
-Night Shift starts new native cards only while the Gateway host has headroom, and keeps Worker sessions free for interactive use. The service exposes the effective values in `/api/health`; tune them in a systemd drop-in and restart only Night Shift.
+Night Shift starts new native cards only while the Gateway host has headroom. The service exposes the effective values in `/api/health`; tune them in a systemd drop-in and restart only Night Shift.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `NIGHTSHIFT_RESERVED_INTERACTIVE_SLOTS` | 9 | Worker sessions never handed to Night Shift; foreground load above this shrinks Night Shift capacity further. |
-| `NIGHTSHIFT_RESERVED_INTERACTIVE_WORKERS` | 3 | Whole Workers never handed to Night Shift. The pool gives each Session its own Worker before packing a second into any process, so N running cards hold N Workers. Reserving only Session slots left one free Worker on V while the Session arithmetic still reported 29 spare. |
+| `NIGHTSHIFT_RESERVED_INTERACTIVE_SLOTS` / `_WORKERS` | — | No longer read (2026-12). They reserved Worker pool room for conversations, but Night Shift's cards run on Codex, outside the pool: on V (2026-11-12..12-03) `worker-queue` and `worker-capacity` never held a start. A drop-in that still sets them is ignored. |
 | `NIGHTSHIFT_HOST_MEMORY_RESERVE_PERCENT` | 40 | Percent of host RAM that must stay available before a new job is admitted. |
 | `NIGHTSHIFT_HOST_MEMORY_RESERVE_MIB` | 4096 | Absolute floor for the same reserve. The larger of the two applies. |
 | `NIGHTSHIFT_AGENT_DB_PRESSURE` | on | Set `0` to stop reading Agent DB lease pressure (below). |
@@ -50,7 +49,7 @@ Night Shift starts new native cards only while the Gateway host has headroom, an
 | `NIGHTSHIFT_WARMUP_WINDOW_MS` / `NIGHTSHIFT_WARMUP_MAX_CARDS` | 90000 / 3 | At most this many Night Shift cards in their first minutes at once; a start waits until one leaves its window (see below). |
 | `NIGHTSHIFT_DISPATCH_START_CREDITS` | 3 | Starts that green probes may save up for the next scheduler pass. Each start is still one green probe; a yellow, red, hold or gap in probing clears them. `1` is the old one start per pass (see "Start credits" below). |
 | `NIGHTSHIFT_DISPATCH_INITIAL_MAX_ACTIVE` | 3 | Concurrency the ramp starts from after a restart or a red probe. |
-| `NIGHTSHIFT_GATEWAY_GREEN_LATENCY_MS` / `_RED_LATENCY_MS` | 250 / 1000 | Worker status RPC latency that pauses growth or halves the target. |
+| `NIGHTSHIFT_GATEWAY_GREEN_LATENCY_MS` / `_RED_LATENCY_MS` | 250 / 1000 | Round trip of the Gateway probe (below) that pauses growth or halves the target. |
 | `NIGHTSHIFT_CARD_REFRESH_MIN_INTERVAL_MS` | 30000 | An explicit `refresh=1` read younger than this is served from the cache. |
 | `NIGHTSHIFT_BOARD_READ_CHUNK` | 200 | Cards per scoped `workboard.cards.list` request. The Gateway client drops any frame over 25 MiB with close code 1006; at ~13 KB per card (≤36 KB) 200 cards stay near 7 MiB. |
 | `NIGHTSHIFT_BOARD_READ_PAUSE_MS` | 250 | Pause between the requests of one chunked read, so a long read never holds the Gateway's main thread back to back. `0` turns it off. |
@@ -58,6 +57,12 @@ Night Shift starts new native cards only while the Gateway host has headroom, an
 | `NIGHTSHIFT_CARD_LABEL_MAX` | 40 | Longest card label the Gateway accepts. A content item id gets this minus `content-item:`. Raise it here once the Gateway's own limit is raised. |
 | `NIGHTSHIFT_SCHEDULER_RETRY_MIN_MS` / `_MAX_MS` | 10000 / 120000 | Backoff between retries after a failed scheduler pass. |
 | `NIGHTSHIFT_SCHEDULER_EVENT_MIN_INTERVAL_MS` | 5000 | Floor between event-driven scheduler passes. Raising it trades stage handoff latency for Gateway main-thread time; 15000 is a reasonable production setting. |
+
+### The Gateway probe
+
+Every `NIGHTSHIFT_GATEWAY_CAPACITY_PROBE_INTERVAL_MS` (5 s) while a card waits, Night Shift calls the Gateway's `last-heartbeat` and times the round trip. The handler returns one value the Gateway keeps in memory (`state.lastHeartbeat`), so the time is the wait behind whatever else the Gateway's main event loop is doing, and the call costs the Gateway nothing. A timeout or error is red.
+
+Until 2026-12 the probe called `vlab.workers.status`, the Worker pool's status, and failed closed when the reply lacked Worker fields: with the pool plugin off, Night Shift would have stopped for good. It also held starts while the pool had queued work or no Worker beyond the interactive reserve (`worker-queue`, `worker-capacity`). Night Shift's cards run on Codex, outside the pool, and on V (2026-11-12..12-03) neither ever held a start, so both are gone. `health` is not used either: called every 100 ms it took about 35% of the main thread on V (2026-10-06).
 
 ### Warm-up slots
 
@@ -67,7 +72,7 @@ A scheduler pass therefore starts at most `NIGHTSHIFT_WARMUP_MAX_CARDS` minus th
 
 The default, 3 cards per 90 s, is Tianyi's choice for throughput (2026-09-29). Most cut runs were 2 to 5 minutes into their run, so a longer window protects more; if lease timeouts stay frequent, lengthen `NIGHTSHIFT_WARMUP_WINDOW_MS` in the drop-in and restart only Night Shift.
 
-When `NIGHTSHIFT_WARMUP_MAX_CARDS` is not set, the limit follows the Gateway's Worker pool (`maxWorkers`, read by the capacity probe): one warming card per five Workers, never fewer than 3. With V's 15-Worker pool that is the same 3. A fixed 3 caps starts at two a minute, and by Little's law the board then holds at most about 2 × the average card length: about 22 cards with V's 11-minute average, and about 6 while the 3-minute brief cards dominate. A 30-Worker pool gets 6. `dispatchWarmup.derived` in `/api/health` says which applies. Set the variable to pin a number.
+When `NIGHTSHIFT_WARMUP_MAX_CARDS` is not set, the limit is 3; V sets 6. A limit of 3 caps starts at two a minute. By Little's law the board then holds at most about 2 × the average card length: about 22 cards with V's 11-minute average, and about 6 while the 3-minute brief cards dominate. (Until 2026-12 an unset limit followed the Worker pool's size, which Night Shift no longer reads.)
 
 ### Start credits
 
@@ -87,7 +92,7 @@ Project limits and the queue are unchanged. `/api/health` reports the setting as
 Each brake decides on its own, so the service keeps a ledger of the time cards spent waiting to start, by the first brake that held them (`dispatch-hold-ledger.mjs`). It observes every `NIGHTSHIFT_GATEWAY_CAPACITY_PROBE_INTERVAL_MS`. Only time with a card ready to start in an active, dispatching project is counted.
 
 - `/api/health` → `dispatchHolds { since, waitingMs, byReason, current }`, since the service started.
-- Every 15 minutes with waiting time, the journal gets one line `{"event":"dispatch.holds", from, to, waitingMs, byReason, running, targetMaxActive, workerCapacity, maxWarming}`. To read a night: `journalctl -u nightshift-workboard --since … --grep dispatch.holds -o cat`.
+- Every 15 minutes with waiting time, the journal gets one line `{"event":"dispatch.holds", from, to, waitingMs, byReason, running, targetMaxActive, maxWarming}`. To read a night: `journalctl -u nightshift-workboard --since … --grep dispatch.holds -o cat`.
 
 | Reason | Brake |
 | --- | --- |
@@ -96,7 +101,6 @@ Each brake decides on its own, so the service keeps a ledger of the time cards s
 | `agent-db-lease-timeout`, `agent-db-harm`, `agent-db-slow-admission` | Agent DB probe, red / red that cut a person's reply / yellow |
 | `gateway-latency-red`, `gateway-probe-error`, `gateway-latency-yellow` | Gateway latency probe |
 | `red-cooldown`, `recovering` | after a red: the cooldown, then waiting for growth to resume |
-| `worker-queue`, `worker-capacity` | the Gateway's Worker pool has queued work, or no Worker beyond the interactive reserve |
 | `target-max-active`, `harm-ceiling` | running has reached the guard's target, or the ceiling a cut reply set |
 | `warmup` | warm-up slots above |
 | `awaiting-probe` | the start a green probe allowed is spent; the next probe allows another |
