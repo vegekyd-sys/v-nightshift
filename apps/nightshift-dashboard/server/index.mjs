@@ -109,6 +109,9 @@ const dispatchInitialMaxActive = positiveInteger(process.env.NIGHTSHIFT_DISPATCH
 // 0 keeps every project at its own limit (orchestrator.mjs projectIdleConcurrencyLimit).
 const idleProjectConcurrency = process.env.NIGHTSHIFT_IDLE_PROJECT_CONCURRENCY === "0"
   ? 0 : positiveInteger(process.env.NIGHTSHIFT_IDLE_PROJECT_CONCURRENCY, PROJECT_CONCURRENCY_MAX, PROJECT_CONCURRENCY_MAX);
+// Start credits a run of green probes may save up for the next scheduler pass
+// (DispatchPressureGuard maxStartCredits). Each start is still one green probe.
+const dispatchStartCredits = positiveInteger(process.env.NIGHTSHIFT_DISPATCH_START_CREDITS, 3, 8);
 // Elastic admission knobs. Interactive slots are Worker sessions never handed to
 // Night Shift; the memory reserve is host RAM kept free before a new job starts.
 const reservedInteractiveSlots = positiveInteger(process.env.NIGHTSHIFT_RESERVED_INTERACTIVE_SLOTS, 9, 128);
@@ -202,6 +205,7 @@ const dispatchPressureGuard = new DispatchPressureGuard({
   greenLatencyMs: gatewayGreenLatencyMs,
   initialMaxActive: dispatchInitialMaxActive,
   maxActive: schedulerMaxWorkboardActive,
+  maxStartCredits: dispatchStartCredits,
   redLatencyMs: gatewayRedLatencyMs,
   reservedInteractiveSlots,
   reservedInteractiveWorkers,
@@ -335,6 +339,7 @@ async function handleApi(request, response, url) {
       dispatchStartIntervalMs,
       schedulerMaxWorkboardActive,
       idleProjectConcurrency,
+      dispatchStartCredits,
       schedulerFailureCooldownMs,
       schedulerEventDebounceMs,
       schedulerEventMinIntervalMs,

@@ -396,3 +396,40 @@ test("reds inside one cooldown halve the target once and only extend the hold", 
   assert.deepEqual([targets[0], targets[12], targets[24]], [4, 2, 1], "18 -> 9 -> 4 -> 2 -> 1 over four minutes, not four probes");
   assert.equal(new Set(targets.slice(1, 12)).size, 1, "nothing in between");
 });
+
+test("green probes between passes save start credits up to the limit; yellow, red or a short target take them back", () => {
+  let now = 1_000;
+  const guard = new DispatchPressureGuard({ initialMaxActive: 30, maxActive: 36, maxStartCredits: 3, now: () => now });
+  const green = (running = 10) => { now += 5_000; return guard.recordProbe({ latencyMs: 80, running }); };
+  green(); green();
+  assert.equal(guard.snapshot(10).availableStarts, 2, "two green probes since the last pass, two starts");
+  green(); green(); green();
+  assert.equal(guard.snapshot(10).availableStarts, 3, "never more than three saved");
+  guard.consumeStarts(2);
+  assert.equal(guard.snapshot(10).availableStarts, 1);
+  // The target still caps what starts: two short of it, two starts.
+  green(); green();
+  const target = guard.snapshot(10).targetMaxActive;
+  assert.equal(guard.snapshot(target - 2).availableStarts, 2);
+  now += 5_000;
+  guard.recordProbe({ latencyMs: 2_000, running: 10 });
+  assert.equal(guard.snapshot(10).availableStarts, 0, "a slow probe clears what was saved");
+});
+
+test("start credits saved before a gap in probing are not spent after it", () => {
+  let now = 1_000;
+  const guard = new DispatchPressureGuard({ initialMaxActive: 30, maxActive: 36, maxStartCredits: 3, now: () => now });
+  for (let probe = 0; probe < 3; probe++) { now += 5_000; guard.recordProbe({ latencyMs: 80, running: 10 }); }
+  assert.equal(guard.snapshot(10).availableStarts, 3);
+  // Nothing waited for ten minutes, so nothing was probed.
+  now += 600_000;
+  guard.recordProbe({ latencyMs: 80, running: 10 });
+  assert.equal(guard.snapshot(10).availableStarts, 1, "one fresh probe, one start");
+});
+
+test("by default each green probe allows one start, as before", () => {
+  let now = 1_000;
+  const guard = new DispatchPressureGuard({ initialMaxActive: 30, maxActive: 36, now: () => now });
+  for (let probe = 0; probe < 4; probe++) { now += 5_000; guard.recordProbe({ latencyMs: 80, running: 10 }); }
+  assert.equal(guard.snapshot(10).availableStarts, 1);
+});

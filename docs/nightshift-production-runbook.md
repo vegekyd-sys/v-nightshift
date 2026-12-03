@@ -48,6 +48,7 @@ Night Shift starts new native cards only while the Gateway host has headroom, an
 | `NIGHTSHIFT_USER_HARM_COOLDOWN_MS` | 900000 | Hold after a lease timeout cut a person's reply. Quiet probes cannot end it early. |
 | `NIGHTSHIFT_ORPHANED_SESSION_MS` | 2700000 | A blocked card whose Agent Session has written nothing for this long is failed as `agent_interrupted` and handed to the stage's retry policy. |
 | `NIGHTSHIFT_WARMUP_WINDOW_MS` / `NIGHTSHIFT_WARMUP_MAX_CARDS` | 90000 / 3 | At most this many Night Shift cards in their first minutes at once; a start waits until one leaves its window (see below). |
+| `NIGHTSHIFT_DISPATCH_START_CREDITS` | 3 | Starts that green probes may save up for the next scheduler pass. Each start is still one green probe; a yellow, red, hold or gap in probing clears them. `1` is the old one start per pass (see "Start credits" below). |
 | `NIGHTSHIFT_DISPATCH_INITIAL_MAX_ACTIVE` | 3 | Concurrency the ramp starts from after a restart or a red probe. |
 | `NIGHTSHIFT_GATEWAY_GREEN_LATENCY_MS` / `_RED_LATENCY_MS` | 250 / 1000 | Worker status RPC latency that pauses growth or halves the target. |
 | `NIGHTSHIFT_CARD_REFRESH_MIN_INTERVAL_MS` | 30000 | An explicit `refresh=1` read younger than this is served from the cache. |
@@ -67,6 +68,19 @@ A scheduler pass therefore starts at most `NIGHTSHIFT_WARMUP_MAX_CARDS` minus th
 The default, 3 cards per 90 s, is Tianyi's choice for throughput (2026-09-29). Most cut runs were 2 to 5 minutes into their run, so a longer window protects more; if lease timeouts stay frequent, lengthen `NIGHTSHIFT_WARMUP_WINDOW_MS` in the drop-in and restart only Night Shift.
 
 When `NIGHTSHIFT_WARMUP_MAX_CARDS` is not set, the limit follows the Gateway's Worker pool (`maxWorkers`, read by the capacity probe): one warming card per five Workers, never fewer than 3. With V's 15-Worker pool that is the same 3. A fixed 3 caps starts at two a minute, and by Little's law the board then holds at most about 2 × the average card length: about 22 cards with V's 11-minute average, and about 6 while the 3-minute brief cards dominate. A 30-Worker pool gets 6. `dispatchWarmup.derived` in `/api/health` says which applies. Set the variable to pin a number.
+
+### Start credits
+
+Each green probe (every `NIGHTSHIFT_GATEWAY_CAPACITY_PROBE_INTERVAL_MS`, 5 s) allows one start. Scheduler passes run about every 20 s on V: `NIGHTSHIFT_SCHEDULER_EVENT_MIN_INTERVAL_MS=15000`, plus the pass itself. Until 2026-12 a probe's start was not kept: whatever the probes since the last pass had allowed, a pass started at most one card.
+
+On V (2026-11-26..12-03) that was about one start a minute. With 15-minute cards, the board held about 16 while the guard's target was near 30 and ready cards waited. In the 15-minute windows where cards waited most of the time, `starting` (51%) and `awaiting-probe` (15%) took two thirds of the waiting. The brakes proper (red, yellow, host memory, recovery) took about 31%.
+
+Green probes now save their starts, up to `NIGHTSHIFT_DISPATCH_START_CREDITS` (default 3), and the next pass uses them:
+- A start still needs a green probe.
+- The target and the warm-up slots (6 per 90 s on V, about 4 a minute) still cap it.
+- Any yellow, red, hold or gap in probing clears what was saved.
+
+Project limits and the queue are unchanged. `/api/health` reports the setting as `dispatchStartCredits`. In the replay candidate (`lab/candidate/nightshift-global-capacity.mjs`, a V-shaped mixed board against origin/main), more cards ran while cards waited: 17.8 → 21.8, and 17.5 → 20.9 with V-like brakes. No pass ever started past the guard's target.
 
 ### Why cards are not starting
 
