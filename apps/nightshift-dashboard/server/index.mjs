@@ -1,5 +1,5 @@
 import { publicCallSummary } from "../../../packages/nightshift-core/src/workflow-calls.mjs";
-import { activeCardCount, derivedWarmupMaxCards, warmupAdmission } from "./active-card-count.mjs";
+import { activeCardCount, warmupAdmission } from "./active-card-count.mjs";
 import { DispatchHoldLedger, dispatchHoldReason } from "./dispatch-hold-ledger.mjs";
 import { buildOverview, overviewDetails } from "./overview.mjs";
 import { needsYouQueue, projectScope } from "../client/src/attention.js";
@@ -112,11 +112,10 @@ const idleProjectConcurrency = process.env.NIGHTSHIFT_IDLE_PROJECT_CONCURRENCY =
 // Start credits a run of green probes may save up for the next scheduler pass
 // (DispatchPressureGuard maxStartCredits). Each start is still one green probe.
 const dispatchStartCredits = positiveInteger(process.env.NIGHTSHIFT_DISPATCH_START_CREDITS, 3, 8);
-// Elastic admission knobs. Interactive slots are Worker sessions never handed to
-// Night Shift; the memory reserve is host RAM kept free before a new job starts.
-const reservedInteractiveSlots = positiveInteger(process.env.NIGHTSHIFT_RESERVED_INTERACTIVE_SLOTS, 9, 128);
-// Workers, not Session slots, are what an interactive turn actually needs.
-const reservedInteractiveWorkers = positiveInteger(process.env.NIGHTSHIFT_RESERVED_INTERACTIVE_WORKERS, 3, 64);
+// The memory reserve is host RAM kept free before a new job starts.
+// NIGHTSHIFT_RESERVED_INTERACTIVE_SLOTS / _WORKERS reserved Worker pool room
+// for conversations; Night Shift's cards run on Codex, outside the pool, so
+// they are no longer read (2026-12) and a drop-in that still sets them is fine.
 const hostMemoryReserveMiB = positiveInteger(process.env.NIGHTSHIFT_HOST_MEMORY_RESERVE_MIB, 4096, 262_144);
 const hostMemoryReservePercent = positiveInteger(process.env.NIGHTSHIFT_HOST_MEMORY_RESERVE_PERCENT, 40, 90);
 // The Agent DB write lease, read from the Gateway journal (see agent-db-pressure-probe.mjs).
@@ -130,9 +129,7 @@ const orphanedSessionMs = positiveInteger(process.env.NIGHTSHIFT_ORPHANED_SESSIO
 // New cards still in their first minutes, the heaviest on the agent database.
 // At most this many at once; a start waits for one to leave its window.
 const warmupWindowMs = positiveInteger(process.env.NIGHTSHIFT_WARMUP_WINDOW_MS, 90_000, 1_800_000);
-// Unset, it follows the Gateway's Worker pool (active-card-count.mjs derivedWarmupMaxCards).
-const warmupMaxStartsSetting = process.env.NIGHTSHIFT_WARMUP_MAX_CARDS
-  ? positiveInteger(process.env.NIGHTSHIFT_WARMUP_MAX_CARDS, 3, 36) : null;
+const warmupMaxCards = positiveInteger(process.env.NIGHTSHIFT_WARMUP_MAX_CARDS, 3, 36);
 const schedulerRetryMinMs = positiveInteger(process.env.NIGHTSHIFT_SCHEDULER_RETRY_MIN_MS, 10_000, 600_000);
 const schedulerRetryMaxMs = positiveInteger(process.env.NIGHTSHIFT_SCHEDULER_RETRY_MAX_MS, 120_000, 600_000);
 // After the Gateway returns from a restart, Night Shift waits this long before it
@@ -207,8 +204,6 @@ const dispatchPressureGuard = new DispatchPressureGuard({
   maxActive: schedulerMaxWorkboardActive,
   maxStartCredits: dispatchStartCredits,
   redLatencyMs: gatewayRedLatencyMs,
-  reservedInteractiveSlots,
-  reservedInteractiveWorkers,
   userHarmCooldownMs,
 });
 const probeAgentDbPressure = createAgentDbPressureProbe({
@@ -228,8 +223,6 @@ let shuttingDown = false;
 let capacityProbePromise = null;
 let capacityProbeTimer = null;
 let holdObservationTimer = null;
-// The Worker pool size from the last probe that reported it.
-let lastWorkerCapacity = null;
 const dispatchHolds = new DispatchHoldLedger();
 // Finished projects' working media is removed once a day (see storage-retention.mjs). V's data
 // disk filled up on 2026-10-14 because nothing ever removed it.
@@ -346,13 +339,11 @@ async function handleApi(request, response, url) {
       schedulerMode: "workboard-events",
       schedulerRepairIntervalMs,
       dispatchPressure: dispatchPressureGuard.snapshot(activeCardCount(cardCache)),
-      dispatchWarmup: { ...warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards() }), derived: warmupMaxStartsSetting === null },
+      dispatchWarmup: warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards }),
       dispatchHolds: dispatchHolds.snapshot(),
       gatewayRestart: gatewayRestart.snapshot(),
       agentModel: { nightshift: serviceAgentModel(store) },
       gatewayCapacityProbeIntervalMs,
-      reservedInteractiveSlots,
-      reservedInteractiveWorkers,
       hostMemoryReserveMiB,
       hostMemoryReservePercent,
       cardRefreshMinIntervalMs,
@@ -1305,7 +1296,7 @@ function runScheduler({ trigger = "manual" } = {}) {
     lastSchedulerTrigger = trigger;
     const started = Date.now();
     const pressure = dispatchPressureGuard.snapshot(activeCardCount(cardCache));
-    const warmup = warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards() });
+    const warmup = warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards });
     const dispatchMaxStarts = Math.min(schedulerDispatchMaxStarts, pressure.availableStarts, warmup.available);
     // One serialized round shares one authoritative board snapshot. API mutations
     // cannot interleave a takeover with a later tick using an older snapshot.
@@ -1435,7 +1426,6 @@ function probeDispatchCapacity() {
       const [hostPressure, agentDbPressure] = await Promise.all([probeHostPressure(), probeAgentDbPressure()]);
       const probe = hostPressure.blocked ? {} : await workboard.probeGatewayCapacity();
       pressure = dispatchPressureGuard.recordProbe({ ...probe, hostPressure, agentDbPressure, running });
-      if (Number.isSafeInteger(probe.workerPool?.workerCapacity)) lastWorkerCapacity = probe.workerPool.workerCapacity;
     } catch (error) {
       if (isGatewayRestartError(error)) {
         holdForGateway(error.message);
@@ -1452,9 +1442,6 @@ function probeDispatchCapacity() {
   return capacityProbePromise;
 }
 
-function warmupMaxCards() {
-  return warmupMaxStartsSetting ?? derivedWarmupMaxCards(lastWorkerCapacity);
-}
 
 // Feeds dispatch-hold-ledger.mjs: is a card waiting to start, and what holds it.
 function observeDispatchHold() {
@@ -1472,12 +1459,12 @@ function observeDispatchHold() {
   });
   const running = activeCardCount(cardCache);
   const pressure = dispatchPressureGuard.snapshot(running);
-  const warmup = warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards() });
+  const warmup = warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards });
   const reason = dispatchHoldReason({
     waiting, gatewayStatus: gatewayRestart.snapshot().status, circuitOpen: schedulerCircuit.snapshot().open, pressure, warmup,
   });
   dispatchHolds.observe(reason, {
-    running, targetMaxActive: pressure.targetMaxActive, workerCapacity: lastWorkerCapacity, maxWarming: warmup.maxWarming,
+    running, targetMaxActive: pressure.targetMaxActive, maxWarming: warmup.maxWarming,
   });
 }
 

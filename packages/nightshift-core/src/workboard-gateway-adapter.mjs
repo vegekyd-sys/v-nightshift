@@ -391,36 +391,17 @@ export class WorkboardGatewayAdapter {
     return this.call("skills.status", { agentId });
   }
 
-  async probeGatewayLatency() {
-    return (await this.probeGatewayCapacity()).latencyMs;
-  }
-
+  // How long the Gateway's main event loop takes to answer. last-heartbeat
+  // returns one value the Gateway keeps in memory (system.ts: state.lastHeartbeat),
+  // so its round trip is the wait behind whatever else the loop is doing, and
+  // it costs the Gateway nothing. Not `health`: called every 100 ms it took
+  // about 35% of the main thread on V (2026-10-06). Not the Worker pool's
+  // status: Night Shift's cards run on Codex, not in the pool, and the probe
+  // failed closed whenever the pool plugin was off.
   async probeGatewayCapacity() {
-    // Probe the admission path without enumerating historical Sessions. A list
-    // limit caps the response, not the cost of loading and merging the stores.
-    // This RPC still waits on the shared Gateway event loop and validates the
-    // live Worker occupancy, so overload and queued foreground work fail closed.
     const started = this.now();
-    const status = await this.call("vlab.workers.status", {});
-    const latencyMs = Math.max(0, this.now() - started);
-    const capacity = status.maxActiveSessions;
-    if (!Number.isSafeInteger(capacity) || capacity < 1 || !Array.isArray(status.workers)) throw new Error("Worker pool capacity is unavailable");
-    const count = value => {
-      if (!Number.isSafeInteger(value) || value < 0) throw new Error("Worker pool occupancy is unavailable");
-      return value;
-    };
-    // Session slots are not the binding resource. The pool gives each Session a
-    // whole Worker before it packs a second one into any process, so report the
-    // Worker numbers too and let the guard reserve interactive room in the unit
-    // the pool actually allocates.
-    const workerCapacity = Number.isSafeInteger(status.maxWorkers) ? status.maxWorkers : undefined;
-    const workersBusy = status.workers.filter((worker) => count(worker.assignedSessions ?? 0) > 0).length;
-    return {latencyMs, workerPool: {
-      capacity,
-      active: status.workers.reduce((sum, worker) => sum + count(worker.activeCount), 0),
-      queued: count(status.pending) + status.workers.reduce((sum, worker) => sum + count(worker.queued), 0),
-      ...(workerCapacity === undefined ? {} : { workerCapacity, workersBusy }),
-    }};
+    await this.call("last-heartbeat", {});
+    return { latencyMs: Math.max(0, this.now() - started) };
   }
 
   onChange(listener) {

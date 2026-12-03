@@ -38,8 +38,6 @@ export function dispatchHoldReason({ waiting, gatewayStatus = "up", circuitOpen 
   }
   if (pressure.holdUntil) return "red-cooldown";
   if (pressure.recoveringPressure) return "recovering";
-  if ((pressure.workerPool?.queued ?? 0) > 0) return "worker-queue";
-  if (pressure.workerHeadroom === 0) return "worker-capacity";
   if (pressure.running >= pressure.targetMaxActive) {
     return pressure.harmCeiling !== null && pressure.harmCeiling <= pressure.targetMaxActive ? "harm-ceiling" : "target-max-active";
   }

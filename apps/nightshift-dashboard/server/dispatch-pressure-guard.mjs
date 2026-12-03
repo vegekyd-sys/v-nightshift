@@ -17,8 +17,6 @@ export class DispatchPressureGuard {
     redCooldownMs = 60_000,
     samplesToGrow = 2,
     probeMaxAgeMs = 10_000,
-    reservedInteractiveSlots = 9,
-    reservedInteractiveWorkers = 3,
     // After a card's writes cut a person's reply, back off long enough for the
     // conversation to finish rather than returning at the next quiet probe.
     userHarmCooldownMs = 900_000,
@@ -53,8 +51,6 @@ export class DispatchPressureGuard {
     this.lastProbe = null;
     this.startCredits = 0;
     this.probeMaxAgeMs = positiveInteger(probeMaxAgeMs, "probeMaxAgeMs");
-    this.reservedInteractiveSlots = positiveInteger(reservedInteractiveSlots, "reservedInteractiveSlots");
-    this.reservedInteractiveWorkers = positiveInteger(reservedInteractiveWorkers, "reservedInteractiveWorkers");
     this.userHarmCooldownMs = positiveInteger(userHarmCooldownMs, "userHarmCooldownMs");
     this.userHarmHoldUntilMs = 0;
     this.harmCeilingRatio = positiveNumber(harmCeilingRatio, "harmCeilingRatio");
@@ -63,16 +59,14 @@ export class DispatchPressureGuard {
     this.harmCeilingBase = null;
     this.harmCeilingAt = 0;
     this.harmRunIds = [];
-    this.workerPool = null;
     this.hostPressure = null;
     this.agentDbPressure = null;
   }
 
   recordProbe({
-    error = null, latencyMs = null, running = 0, workerPool = null, hostPressure = null, agentDbPressure = null,
+    error = null, latencyMs = null, running = 0, hostPressure = null, agentDbPressure = null,
   } = {}) {
     const at = this.now();
-    this.workerPool = workerPool;
     this.hostPressure = hostPressure;
     this.agentDbPressure = agentDbPressure;
     // A first or stale host sample has measured nothing yet. Withhold starts
@@ -97,7 +91,7 @@ export class DispatchPressureGuard {
       : this.redCooldownMs;
     const normalizedRunning = Math.max(0, Number(running) || 0);
     const normalizedLatency = Number.isFinite(latencyMs) ? Math.max(0, latencyMs) : null;
-    if (!error && normalizedLatency !== null && normalizedRunning === 0 && (!workerPool || workerPool.active === 0) && normalizedLatency < this.redLatencyMs) {
+    if (!error && normalizedLatency !== null && normalizedRunning === 0 && normalizedLatency < this.redLatencyMs) {
       this.idleLatencySamples.push(normalizedLatency);
       if (this.idleLatencySamples.length > 8) this.idleLatencySamples.shift();
     }
@@ -151,14 +145,12 @@ export class DispatchPressureGuard {
       };
       return this.snapshot(normalizedRunning);
     }
-    // A periodic isolated pause must not starve a healthy pool forever. Four
+    // A periodic isolated pause must not starve a healthy Gateway forever. Four
     // fresh successful probes spanning at least 15 seconds can end the red
     // cooldown early. Recovery admits only one new job, then needs new probes.
-    const recoveryHeadroom = workerPool && workerPool.queued === 0 &&
-      workerPool.capacity - workerPool.active > this.reservedInteractiveSlots;
     const continuous = this.lastProbe?.level === "green" &&
       at - Date.parse(this.lastProbe.at) <= this.probeMaxAgeMs;
-    if (this.recoveringPressure && recoveryHeadroom) {
+    if (this.recoveringPressure) {
       if (!continuous || this.recoveryGreenStartedAt === null) {
         this.recoveryGreenStartedAt = at;
         this.recoveryGreenSamples = 0;
@@ -212,31 +204,11 @@ export class DispatchPressureGuard {
     const probed = this.lastProbe !== null && this.now() - Date.parse(this.lastProbe.at) <= this.probeMaxAgeMs;
     const hold = this.now() < this.holdUntilMs;
     const thresholds = this.effectiveThresholds();
-    const foreground = Math.max(0, (this.workerPool?.active ?? running) - running);
-    const sessionCapacity = this.workerPool
-      ? Math.max(0, this.workerPool.capacity - Math.max(this.reservedInteractiveSlots, foreground) - running)
-      : Infinity;
-    // The pool gives each Session a whole Worker before it packs a second one
-    // into any process, so N running cards hold N Workers, not N divided by
-    // sessionsPerWorker. Counting interactive headroom in Session slots
-    // therefore protects a resource that is not the bottleneck: on V, 7 cards
-    // held 7 of 11 live Workers and left one free, while the Session
-    // arithmetic still reported 45 - 9 - 7 = 29 spare and kept dispatching.
-    const workerHeadroom = Number.isSafeInteger(this.workerPool?.workerCapacity)
-        && Number.isSafeInteger(this.workerPool?.workersBusy)
-      ? Math.max(0, this.workerPool.workerCapacity - this.reservedInteractiveWorkers - this.workerPool.workersBusy)
-      : Infinity;
-    const capacity = Math.min(sessionCapacity, workerHeadroom);
-    const poolBusy = (this.workerPool?.queued ?? 0) > 0;
-    const availableStarts = !probed || hold || this.recoveringPressure || poolBusy ? 0
-      : Math.min(this.startCredits, Math.max(0, this.targetMaxActive - Math.max(0, running)), capacity);
+    const availableStarts = !probed || hold || this.recoveringPressure ? 0
+      : Math.min(this.startCredits, Math.max(0, this.targetMaxActive - Math.max(0, running)));
     return {
-      workerPool: this.workerPool,
       hostPressure: this.hostPressure,
       agentDbPressure: this.agentDbPressure,
-      reservedInteractiveSlots: this.reservedInteractiveSlots,
-      reservedInteractiveWorkers: this.reservedInteractiveWorkers,
-      workerHeadroom: Number.isFinite(workerHeadroom) ? workerHeadroom : null,
       recoveringPressure: this.recoveringPressure,
       availableStarts: availableStarts,
       baselineLatencyMs: thresholds.baselineLatencyMs,

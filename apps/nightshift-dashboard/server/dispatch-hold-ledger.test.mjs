@@ -4,8 +4,6 @@ import { DispatchHoldLedger, dispatchHoldReason } from "./dispatch-hold-ledger.m
 import { DispatchPressureGuard } from "./dispatch-pressure-guard.mjs";
 import { warmupAdmission } from "./active-card-count.mjs";
 
-const pool = (workersBusy, workerCapacity = 15) => ({ capacity: 45, active: workersBusy, queued: 0, workerCapacity, workersBusy });
-
 function guardAt(now) {
   return new DispatchPressureGuard({ initialMaxActive: 12, maxActive: 36, now: () => now });
 }
@@ -32,10 +30,9 @@ test("each brake is named, in the order it gates a start", () => {
   assert.equal(reason({ error: "gateway timeout" }), "gateway-probe-error");
   assert.equal(reason({ latencyMs: 50, agentDbPressure: { level: "yellow" } }), "agent-db-slow-admission");
   assert.equal(reason({ latencyMs: 600 }), "gateway-latency-yellow");
-  assert.equal(reason({ latencyMs: 50, workerPool: pool(12) }, { running: 4 }), "worker-capacity");
-  assert.equal(reason({ latencyMs: 50, workerPool: pool(4) }, { running: 12 }), "target-max-active");
-  assert.equal(reason({ latencyMs: 50, workerPool: pool(4) }, { warmup: { available: 0 } }), "warmup");
-  assert.equal(reason({ latencyMs: 50, workerPool: pool(4) }), "starting");
+  assert.equal(reason({ latencyMs: 50 }, { running: 12 }), "target-max-active");
+  assert.equal(reason({ latencyMs: 50 }, { warmup: { available: 0 } }), "warmup");
+  assert.equal(reason({ latencyMs: 50 }), "starting");
 });
 
 test("a red probe followed by green ones reads as the red cooldown, then recovery", () => {
@@ -74,9 +71,9 @@ test("an observation gap counts at most the cap, and a quiet window logs nothing
   let now = 0;
   const lines = [];
   const ledger = new DispatchHoldLedger({ now: () => now, maxGapMs: 10_000, summaryIntervalMs: 60_000, log: (line) => lines.push(line) });
-  ledger.observe("worker-capacity");
+  ledger.observe("red-cooldown");
   now += 300_000; ledger.observe(null);
-  assert.equal(ledger.snapshot().byReason["worker-capacity"], 10_000);
+  assert.equal(ledger.snapshot().byReason["red-cooldown"], 10_000);
   now += 120_000; ledger.observe(null);
   assert.equal(lines.length, 1, "the second window had nothing waiting");
 });
@@ -86,6 +83,6 @@ test("the warm-up gate is reported once the other brakes pass", () => {
   const warming = [1, 2, 3].map((index) => ({ status: "running", execution: { startedAt: now - index * 10_000 } }));
   const warmup = warmupAdmission(warming, { now, windowMs: 90_000, maxWarming: 3 });
   const guard = guardAt(now);
-  guard.recordProbe({ latencyMs: 50, running: 3, workerPool: pool(3) });
+  guard.recordProbe({ latencyMs: 50, running: 3 });
   assert.equal(dispatchHoldReason({ waiting: true, pressure: guard.snapshot(3), warmup }), "warmup");
 });
