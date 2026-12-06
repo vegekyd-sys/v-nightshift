@@ -41,7 +41,7 @@ const USAGE = [
   "cards approve-all <card-id> [<card-id> …] --evidence <text> [--actor V]",
   "cards retry <card-id> [--actor V] [--note <text>] [--allow-new-operation]",
   "cards takeover <card-id> --reason <text> [--actor V] | human-complete <card-id> [--actor V]",
-  "operations reserve|checkpoint <card-id>",
+  "operations reserve|checkpoint <card-id>   (<card-id>: copy \"Card id\" from the Worker protocol; an unambiguous prefix of 8+ characters also works)",
   "operations authorize-recovery <card-id> --failed-operation <key> --request-hash <sha256> --reason <text> --authorization <ref> --evidence <ref> [--actor V]",
   "governance audit [--refresh] | archive|restore <manifest.json> [--apply]",
   "storage retention [--apply]",
@@ -421,7 +421,7 @@ async function run(input) {
     const instanceId = card.metadata?.automation?.instanceId ?? label(card, "instance");
     const reason = option(input, "--reason");
     if (action === "takeover" && !reason) throw new Error("cards takeover <card-id> --reason <text> [--actor V]");
-    return api(`/api/instances/${encodeURIComponent(instanceId)}/cards/${encodeURIComponent(subject)}/human-${action === "takeover" ? "takeover" : "complete"}`, {
+    return api(`/api/instances/${encodeURIComponent(instanceId)}/cards/${encodeURIComponent(card.id)}/human-${action === "takeover" ? "takeover" : "complete"}`, {
       body: JSON.stringify({ actor: option(input, "--actor") ?? "Night Shift operator", reason }),
       method: "POST",
     });
@@ -458,7 +458,7 @@ async function run(input) {
     if (!evidence) throw new Error("--evidence is required for a card decision or retry");
     const approval = automation.approval ?? {};
     const endpointAction = action === "changes" ? "request-changes" : action;
-    return api(`/api/cards/${encodeURIComponent(subject)}/${endpointAction}`, {
+    return api(`/api/cards/${encodeURIComponent(card.id)}/${endpointAction}`, {
       body: JSON.stringify({ actor, contentItemId, effect: approval.effect, evidence, instanceId, scope: approval.scope, stageId }),
       method: "POST",
     });
@@ -480,10 +480,10 @@ async function resolveWorkflow(project) {
   return project;
 }
 
+// The server accepts an unambiguous id prefix and, for an unknown id, names
+// the closest running cards; pass its answer through unchanged.
 async function findCard(id) {
-  const result = await api(`/api/cards/${encodeURIComponent(id)}`).catch((error) => {
-    throw new Error(/not found/i.test(error.message) ? `Unknown native Workboard card ${id}` : error.message);
-  });
+  const result = await api(`/api/cards/${encodeURIComponent(id)}`);
   return result.card;
 }
 
