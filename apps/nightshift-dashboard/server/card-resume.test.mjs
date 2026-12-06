@@ -12,6 +12,7 @@ test(`card retry uses the signed-in identity and card ID, and only queues guarde
   let response;
   await vm.runInNewContext(`(async () => {${route}})()`, {
     request: { method: "POST" }, response: {}, url: { pathname: "/api/cards/source-card/retry" },
+    lookupCard: async id => ({ card: { id } }),
     bodyJson: async () => ({ actor: "spoofed", instanceId: "another-project", stageId: "purchase", evidence: "继续原任务", allowNewOperation: true }),
     operatorIdentity: () => "authenticated:V",
     serializedOperation: async f => { serializing = true; try { return await f(); } finally { serializing = false; } },
@@ -35,6 +36,7 @@ test("card retry returns a recovery conflict without scheduling work", async () 
   let result;
   await vm.runInNewContext(`(async () => {${route}})()`, {
     request: { method: "POST" }, response: {}, url: { pathname: "/api/cards/source-card/retry" },
+    lookupCard: async id => ({ card: { id } }),
     bodyJson: async () => ({}), operatorIdentity: () => "local:V", serializedOperation: f => f(),
     runtime: { resume: async () => { throw Object.assign(new Error("supplier readback required"), { statusCode: 409 }); } },
     refreshCards: () => assert.fail("conflicts do not mutate the board cache"),

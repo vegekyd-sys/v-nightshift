@@ -5,6 +5,7 @@ import { buildOverview, overviewDetails } from "./overview.mjs";
 import { needsYouQueue, projectScope } from "../client/src/attention.js";
 import { projectTally } from "../client/src/stage-tasks.js";
 import { CardFingerprints } from "./card-fingerprints.mjs";
+import { cardNotFound, matchCardId } from "./card-id-lookup.mjs";
 import { clientTimingEvent } from "./client-timing.mjs";
 import { createContentItemsManifestSync } from "./content-items-manifest.mjs";
 import { runSchedulerPass, instanceCardIds, visibleCardIds, changeableCardIds } from "../../../packages/nightshift-core/src/scheduler-pass.mjs";
@@ -404,9 +405,9 @@ async function handleApi(request, response, url) {
   if (request.method === "GET" && fullCardMatch) {
     // The overview carries a lean card; the drawer asks for the whole one.
     const cardId = decodeURIComponent(fullCardMatch[1]);
-    const card = cardCache.find((entry) => entry.id === cardId) ?? (await refreshCards({ cardIds: [cardId] })).find((entry) => entry.id === cardId);
+    const { card, ...miss } = await lookupCard(cardId);
     if (!card) {
-      json(response, 404, { error: "Workboard card not found" });
+      json(response, miss.statusCode, { error: miss.error, candidates: miss.candidates });
       return;
     }
     json(response, 200, { card: withCardLinks(card) });
@@ -597,9 +598,9 @@ async function handleApi(request, response, url) {
   const cardSessionMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/session$/);
   if (request.method === "GET" && cardSessionMatch) {
     const cardId = decodeURIComponent(cardSessionMatch[1]);
-    const card = cardCache.find((entry) => entry.id === cardId) ?? (await refreshCards({ cardIds: [cardId] })).find((entry) => entry.id === cardId);
+    const { card, ...miss } = await lookupCard(cardId);
     if (!card) {
-      json(response, 404, { error: "Workboard card not found" });
+      json(response, miss.statusCode, { error: miss.error, candidates: miss.candidates });
       return;
     }
     const attempts = nativeCardAttempts(card);
@@ -628,7 +629,7 @@ async function handleApi(request, response, url) {
       .map(presentSessionMessage);
     json(response, 200, {
       attempt: presentAttempt(attempt),
-      cardId,
+      cardId: card.id,
       messages,
       runId: attempt.runId,
       sessionKey: attempt.sessionKey,
@@ -848,8 +849,13 @@ async function handleApi(request, response, url) {
   const recoveryMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/operations\/authorize-recovery$/);
   if (request.method === "POST" && recoveryMatch) {
     const body = await bodyJson(request);
+    const { card, ...miss } = await lookupCard(decodeURIComponent(recoveryMatch[1]));
+    if (!card) {
+      json(response, miss.statusCode, { error: miss.error, candidates: miss.candidates });
+      return;
+    }
     const result = await serializedOperation(() => runtime.authorizeOperationRecovery({
-      cardId: decodeURIComponent(recoveryMatch[1]), actor: operatorIdentity(request, body),
+      cardId: card.id, actor: operatorIdentity(request, body),
       failedOperationKey: body.failedOperationKey, requestHash: body.requestHash,
       reason: body.reason, authorization: body.authorization, evidence: body.evidence,
     }));
@@ -859,9 +865,9 @@ async function handleApi(request, response, url) {
   const operationMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/operations\/(reserve|checkpoint)$/);
   if (request.method === "POST" && operationMatch) {
     const cardId = decodeURIComponent(operationMatch[1]);
-    const card = cardCache.find((entry) => entry.id === cardId) ?? (await refreshCards({ cardIds: [cardId] })).find((entry) => entry.id === cardId);
+    const { card, ...miss } = await lookupCard(cardId);
     if (!card) {
-      json(response, 404, { error: "Workboard card not found" });
+      json(response, miss.statusCode, { error: miss.error, candidates: miss.candidates });
       return;
     }
     const coordinates = resolveNightShiftCardContext({ card });
@@ -905,13 +911,13 @@ async function handleApi(request, response, url) {
         instanceId: context.instanceId,
         contentItemId: context.contentItemId,
         stageId: context.stageId,
-        ownerCardId: cardId,
+        ownerCardId: card.id,
         requestHash: body.requestHash.toLowerCase(),
       }));
       return;
     }
     const operation = store.getExternalOperation(idempotencyKey);
-    if (!operation || operation.ownerCardId !== cardId) {
+    if (!operation || operation.ownerCardId !== card.id) {
       json(response, 409, { error: "Reserve this external operation before checkpointing it" });
       return;
     }
@@ -956,9 +962,9 @@ async function handleApi(request, response, url) {
   if (request.method === "POST" && decisionMatch) {
     const body = await bodyJson(request);
     const cardId = decodeURIComponent(decisionMatch[1]);
-    const card = cardCache.find((entry) => entry.id === cardId) ?? (await refreshCards({ cardIds: [cardId] })).find((entry) => entry.id === cardId);
+    const { card, ...miss } = await lookupCard(cardId);
     if (!card) {
-      json(response, 404, { error: "Workboard card not found" });
+      json(response, miss.statusCode, { error: miss.error, candidates: miss.candidates });
       return;
     }
     const input = decisionInput({ body, card });
@@ -1205,10 +1211,15 @@ async function handleApi(request, response, url) {
   const retryMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/retry$/);
   if (request.method === "POST" && retryMatch) {
     const body = await bodyJson(request);
+    const { card, ...miss } = await lookupCard(decodeURIComponent(retryMatch[1]));
+    if (!card) {
+      json(response, miss.statusCode, { error: miss.error, candidates: miss.candidates });
+      return;
+    }
     try {
       const actor = operatorIdentity(request, body);
       const result = await serializedOperation(() => runtime.resume({
-        cardId: decodeURIComponent(retryMatch[1]), actor, note: body.note ?? body.evidence ?? null,
+        cardId: card.id, actor, note: body.note ?? body.evidence ?? null,
         allowNewOperation: body.allowNewOperation === true,
       }));
       await refreshCards({ cardIds: result.affectedCardIds });
@@ -1601,6 +1612,18 @@ async function refreshVisibleCards({ includeArchived = false } = {}) {
 }
 
 const cardFingerprints = new CardFingerprints();
+
+// A card-scoped command names its card by exact id or by an unambiguous prefix
+// of the cached cards; otherwise one targeted Gateway read for that id. An
+// unknown id is answered with the closest running cards from the cache, never
+// with a board read (2026-12-06: a mistyped id ended in a whole-board list
+// that froze V's Gateway for 49 s).
+async function lookupCard(cardId) {
+  const cached = matchCardId(cardId, cardCache);
+  if (cached.card || cached.error) return cached;
+  const card = (await refreshCards({ cardIds: [cardId] })).find((entry) => entry.id === cardId);
+  return card ? { card } : cardNotFound(cardId, cardCache);
+}
 
 async function refreshCards({ cardIds = null } = {}) {
   const scoped = Array.isArray(cardIds);
