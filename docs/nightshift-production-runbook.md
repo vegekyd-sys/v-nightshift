@@ -375,7 +375,7 @@ A routine pass reads only the cards that can still change; the five-minute repai
 
 ## Board reads
 
-The service never lists the whole native board on a schedule. Scheduler passes, project ticks, decisions, retries and human takeovers read the exact card IDs recorded for the project. `GET /api/cards?refresh=1` and `GET /api/bootstrap?refresh=1` read only the cards of projects that are not archived, and `includeArchived=1` is the one path that walks the whole board; both honour the minimum interval above. A mature production board holds thousands of archived cards, and each full listing walks every one of them on the Gateway main thread. Acceptance scripts must poll `/api/cards` without `refresh=1`.
+The service never lists the whole native board on a schedule. Scheduler passes, project ticks, decisions, retries and human takeovers read the exact card IDs recorded for the project. Explicit `refresh=1` on overview, cards and bootstrap refreshes live and recently paused projects, throttled per project. Delivered and shelved projects stay in the startup cache; `/api/overview?refresh=1&project=ID` also refreshes that non-archived project. For an immediate read of just one project use `/api/cards?project=ID`. Governance audit and `/api/cards?includeArchived=1&refresh=1` can still request a full board read, subject to the minimum interval. A mature production board holds thousands of archived cards, and each full listing walks every one of them on the Gateway main thread. Acceptance scripts must poll `/api/cards` without `refresh=1`.
 
 The 40 percent default was sized on a 16 GiB lab host. A 32 GiB production host that should run Night Shift whenever it is idle normally uses 20 percent with the 4 GiB floor.
 
