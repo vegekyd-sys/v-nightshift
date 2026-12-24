@@ -394,9 +394,10 @@ async function handleApi(request, response, url) {
   }
   if (request.method === "GET" && url.pathname === "/api/overview") {
     const force = url.searchParams.get("refresh") === "1";
-    if (force) await refreshVisibleCards();
+    const project = url.searchParams.get("project") || null;
+    if (force) await refreshVisibleCards({ project });
     const started = performance.now();
-    const { value, hit } = overviewFor(url.searchParams.get("scope") ?? "live", { force, project: url.searchParams.get("project") || null });
+    const { value, hit } = overviewFor(url.searchParams.get("scope") ?? "live", { force, project });
     json(response, 200, value, { revalidate: true, headers: { "Server-Timing": `overview;desc="${hit ? "cached" : "built"}";dur=${(performance.now() - started).toFixed(1)}` } });
     return;
   }
@@ -1579,24 +1580,34 @@ function positiveInteger(value, fallback, maximum) {
   return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= maximum ? parsed : fallback;
 }
 
-// Explicit refresh entry points read only the cards of projects that are not
-// archived; the archived majority of a mature board is never shown or
-// scheduled. Governance may ask for the whole board. Either read is served
-// from the cache when a recent one exists, so a polling client cannot make
-// the Gateway walk its card store every few seconds.
-let lastVisibleRefreshAt = 0;
+// An explicit dashboard refresh shares the scheduler's read queue. Refresh
+// moving projects, not years of delivered cards. Startup still fills the
+// history cache; a focused refresh can update one historical project too.
+const refreshedProjects = new Map();
 let lastFullRefreshAt = 0;
-async function refreshVisibleCards({ includeArchived = false } = {}) {
+async function refreshVisibleCards({ includeArchived = false, project = null } = {}) {
   const now = Date.now();
-  const last = includeArchived ? lastFullRefreshAt : Math.max(lastVisibleRefreshAt, lastFullRefreshAt);
-  if (now - last < cardRefreshMinIntervalMs) return cardCache;
+  if (now - lastFullRefreshAt < cardRefreshMinIntervalMs) return cardCache;
   if (includeArchived) {
     const cards = await refreshCards();
     lastFullRefreshAt = Date.now();
     return cards;
   }
-  await refreshCards({ cardIds: visibleCardIds(store) });
-  lastVisibleRefreshAt = Date.now();
+
+  // Throttle per project: refreshing the live view must not suppress a
+  // subsequent request for a different project within the same interval.
+  for (const [id, at] of refreshedProjects) {
+    if (now - at >= cardRefreshMinIntervalMs) refreshedProjects.delete(id);
+  }
+  const projects = store.listInstances().filter((instance) => {
+    const scope = projectScope(instance, now);
+    return scope !== "archived" && !refreshedProjects.has(instance.id)
+      && (scope === "live" || scope === "paused" || instance.id === project);
+  });
+  if (!projects.length) return cardCache;
+  await refreshCards({ cardIds: projects.flatMap(({ id }) => instanceCardIds(store, id)) });
+  const completedAt = Date.now();
+  for (const { id } of projects) refreshedProjects.set(id, completedAt);
   return cardCache;
 }
 
