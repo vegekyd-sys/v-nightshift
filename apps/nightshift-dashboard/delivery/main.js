@@ -1,3 +1,4 @@
+import { wirePreviews } from "./preview.js";
 import { fetchDownload } from "./download.js";
 import { downloadZip } from "client-zip";
 import { readManifest, trustedUrl } from "./manifest.js";
@@ -70,7 +71,8 @@ function tile(item, index) {
   return `
     <article class="tile" data-index="${index}">
       <div class="frame">
-        <video preload="none" playsinline muted hidden data-src="${escapeAttr(item.url)}" data-poster-at="${posterAt(item.durationSec)}"></video>
+        <canvas hidden aria-hidden="true"></canvas>
+        <video preload="none" playsinline muted hidden data-src="${escapeAttr(item.url)}"></video>
         <button class="play" type="button" aria-label="播放 ${escapeAttr(item.title)}"><span>${ICON_PLAY}</span></button>
         <span class="index">${String(index + 1).padStart(2, "0")}</span>
       </div>
@@ -86,38 +88,8 @@ function tile(item, index) {
 
 function wire(delivery) {
   const tiles = [...app.querySelectorAll(".tile")];
-  // A poster frame for tiles on screen; the full video only when played.
-  const observer = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      const video = entry.target.querySelector("video");
-      if (!video.src) {
-        video.preload = "metadata";
-        video.src = `${video.dataset.src}#t=${video.dataset.posterAt}`;
-        video.hidden = false;
-      }
-      observer.unobserve(entry.target);
-    }
-  }, { rootMargin: "300px 0px" }) : null;
-
+  wirePreviews(tiles);
   tiles.forEach((element, index) => {
-    const video = element.querySelector("video");
-    const play = element.querySelector(".play");
-    if (observer) observer.observe(element);
-    else { video.preload = "metadata"; video.src = `${video.dataset.src}#t=${video.dataset.posterAt}`; video.hidden = false; }
-    play.addEventListener("click", () => {
-      if (!video.src) video.src = video.dataset.src;
-      video.hidden = false;
-      video.muted = false;
-      video.controls = true;
-      play.remove();
-      element.querySelector(".index")?.remove();
-      for (const other of app.querySelectorAll("video")) if (other !== video) other.pause();
-      video.play().catch(() => {});
-    });
-    video.addEventListener("play", () => {
-      for (const other of app.querySelectorAll("video")) if (other !== video) other.pause();
-    });
     element.querySelector(".save").addEventListener("click", (event) => saveOne(delivery.items[index], event.currentTarget));
   });
 
@@ -253,11 +225,6 @@ function saveBlob(blob, name) {
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
-// Short videos open on a fade from black; a frame a little in shows the content.
-function posterAt(seconds) {
-  return Number.isFinite(seconds) && seconds > 0 ? Math.min(1.5, seconds * 0.1).toFixed(2) : "1.5";
 }
 
 function formatBytes(bytes) {
