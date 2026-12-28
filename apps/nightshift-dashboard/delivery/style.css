@@ -59,7 +59,7 @@ button { font: inherit; color: inherit; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(208px, 1fr)); gap: 40px 24px; }
 .tile { min-width: 0; }
 .frame { position: relative; aspect-ratio: 9 / 16; border-radius: 14px; overflow: hidden; background: var(--surface); }
-.frame video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; background: #000; }
+.frame canvas, .frame video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; background: #000; }
 /* Covers may fill the tile; playback must keep the whole frame, even when the
    browser's fullscreen viewport has a different aspect ratio from the video. */
 .frame video[controls] { object-fit: contain; }
@@ -71,6 +71,8 @@ button { font: inherit; color: inherit; }
   background: rgba(15, 16, 18, .52); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
   transition: transform .15s ease, background .15s ease;
 }
+.frame [hidden] { display: none; }
+.play.retry::after { content: "加载失败，点击重试"; position: absolute; bottom: 18%; color: white; background: #222c; padding: 4px 8px; border-radius: 4px; }
 .play:hover span { transform: scale(1.06); background: rgba(15, 16, 18, .66); }
 .play svg { width: 20px; height: 20px; margin-left: 3px; fill: #fff; }
 .index { position: absolute; top: 12px; left: 12px; color: #fff; font-size: 12px; font-weight: 600; text-shadow: 0 1px 6px rgba(0,0,0,.45); font-variant-numeric: tabular-nums; }
