@@ -39,7 +39,7 @@ export function overviewDetails(instance, scope, now = Date.now(), project = nul
 // detail. Without it the instance passed in must carry its items and runs.
 // `queue` is the 需要你 queue (needsYouQueue), which decides a task's kind as
 // it does on the pages.
-export function buildOverview({ scope = "live", project = null, instances, cards, releases, operationsFor, skippedFor, tallyFor, queue = null, now = Date.now() }) {
+export function buildOverview({ scope = "live", project = null, instances, cards, releases, operationsFor, skippedFor, tallyFor, presentCard = card => card, queue = null, now = Date.now() }) {
   const wanted = overviewScope(scope);
   const visible = instances.filter((instance) => instance.status !== "archived");
   const detailed = new Set(visible.filter((instance) => overviewDetails(instance, wanted, now, project)).map((instance) => instance.id));
@@ -78,7 +78,7 @@ export function buildOverview({ scope = "live", project = null, instances, cards
     instances: visible.map((instance) => detailed.has(instance.id)
       ? leanProject(instance, operationsFor?.(instance.id) ?? [], skippedFor?.(instance.id) ?? [], workStartedAt.get(instance.id), stagesBySha.get(instance.workflowSha256))
       : { ...projectSummary(instance, workStartedAt.get(instance.id)), tally: tally(instance) }),
-    cards: shown.cards.map(leanCard),
+    cards: shown.cards.map(card => leanCard(presentCard(card))),
     // Finished cards of undetailed projects the 全部 scope counted but did not send.
     ...(wanted === "all" ? { omittedDoneCards: shown.omittedDone } : {}),
     workflows: releases.map((release) => usedShas.has(release.workflowSha256) || latestShas.has(release.workflowSha256)

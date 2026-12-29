@@ -163,3 +163,16 @@ test("a tally judges a blocked task by the 需要你 queue, as the pages do", ()
   assert.deepEqual(counts({ queue }), { "needs-you": 1, healing: 1 }, "only the queued card needs a person");
   assert.deepEqual(counts({}), { "needs-you": 2 }, "without a queue the board judges blocked cards itself");
 });
+
+test("only shown cards need human attempts and links, including focused and all scopes", () => {
+  for (const options of [{scope:"live"}, {scope:"shelved"}, {scope:"all"}, {scope:"live",project:"OLD"}]) {
+    const data = fixture();
+    const present = card => ({...card, links:{task:card.id}, humanAttempt:{state:"active"}});
+    const seen = [];
+    const before = buildOverview({...data,...options,now:NOW,cards:data.cards.map(present)});
+    const after = buildOverview({...data,...options,now:NOW,presentCard:card => {seen.push(card.id);return present(card);}});
+    assert.deepEqual(after,before);
+    assert.deepEqual(seen,after.cards.map(card=>card.id));
+    if (options.scope === "live" && !options.project) assert.deepEqual(seen,["c-live"]);
+  }
+});

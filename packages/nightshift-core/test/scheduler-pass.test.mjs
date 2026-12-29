@@ -546,3 +546,39 @@ test("after a reconnect only cards that can have moved are read back", () => {
   assert.deepEqual(changeableCardIds(store, { cards: [], nowMs: now }).sort(), visible);
   assert.equal(visible.length, 13);
 });
+
+test("scheduler selects active descendants and draining projects without hydrating history", async (t) => {
+  const { NightShiftStore } = await import("../src/store.mjs");
+  const store = new NightShiftStore();
+  t.after(() => store.close());
+  const db = store.db;
+  const nowMs = Date.parse("2026-12-30T00:00:00Z");
+  db.exec(`
+    INSERT INTO workflow_releases(workflow_sha,workflow_id,version,name,source_yaml,manifest_json,published_at)
+      VALUES('w','w','1','w','','{}','1');
+    INSERT INTO instances(id,name,workflow_sha,status,inputs_json,agent_bindings_json,created_at,updated_at)
+      VALUES ('root','r','w','active','{}','{}','0','5'),('child','c','w','paused','{}','{}','0','4'),
+      ('old','o','w','done','{}','{}','0','3'),('drain','d','w','paused','{}','{}','0','2'),
+      ('stale','s','w','archived','{}','{}','0','1');
+    INSERT INTO workflow_calls VALUES('call','root','child','ctl','s','',1,1,'{"parentId":"root","childId":"child"}');
+    INSERT INTO stage_runs(instance_id,stage_id,attempt,card_id,status,updated_at) VALUES
+      ('root','s',1,'r','done','0'),('child','s',1,'c','ready','0'),('old','s',1,'o','done','0'),
+      ('stale','s',1,'s','running','2026-12-29T23:30:00Z');
+    INSERT INTO content_items VALUES('drain','i','i',null,'active',0,'{}','0','0');
+    INSERT INTO content_item_runs(instance_id,content_item_id,stage_id,attempt,card_id,status,updated_at)
+      VALUES('drain','i','s',1,'d','running','unknown');
+  `);
+  store.recordActionCard({actionKey:"a", instanceId:"child", cardId:"approval"});
+  store.recordActionCard({actionKey:"r", instanceId:"root", cardId:"r"});
+  for (const fn of ["listStageRuns","listContentItemRuns","listActionCardIds"]) {
+    const read = store[fn].bind(store);
+    store[fn] = id => {
+      assert.ok(!["old","stale"].includes(id), "read history for " + id);
+      return read(id);
+    };
+  }
+  assert.deepEqual(schedulerCardIds(store,null,{nowMs,fullSweep:false}), ["c","approval","d"]);
+  assert.deepEqual(schedulerCardIds(store,null,{nowMs,fullSweep:true}), ["r","c","approval","d"]);
+  db.exec("UPDATE content_item_runs SET status='done'; UPDATE instances SET status='paused' WHERE id='root'");
+  assert.deepEqual(schedulerCardIds(store,null,{nowMs,fullSweep:true}), []);
+});

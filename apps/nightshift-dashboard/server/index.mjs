@@ -381,7 +381,7 @@ async function handleApi(request, response, url) {
       cards: visibleCards(cardCache, instances).map(cardLinker()),
       cardsUpdatedAt,
       events: store.listEvents(null, 80),
-      instances: instances.map(withInstanceLinks),
+      instances: instances.map(instance => withInstanceLinks(instance)),
       links: dashboardLinks(),
       workflows: store.listReleases().map(withWorkflowLinks),
     }, { revalidate: true });
@@ -2185,8 +2185,7 @@ function withWorkflowLinks(release) {
   return { ...release, links: workflowLinks(release) };
 }
 
-function projectConcurrency(instance) {
-  const release = store.getRelease(instance.workflowSha256)?.manifest;
+function projectConcurrency(instance, release = store.getRelease(instance.workflowSha256)?.manifest) {
   const own = store.getInstanceControl(instance.id).perInstanceLimit;
   return {
     effective: projectConcurrencyLimit(release, { perInstanceLimit: own }),
@@ -2212,9 +2211,9 @@ function overviewKey(scope, now) {
   return JSON.stringify([changes, dataVersion, cardsUpdatedAt, lastSchedulerAt, gatewayRestart.snapshot(), needsYou.pendingList(), Math.floor(now / 60_000)]);
 }
 
-function overviewFor(scope, { force = false, project = null } = {}) {
+function overviewFor(scope, { force = false, project = null, warming = false } = {}) {
   const now = Date.now();
-  overviewWantedAt = now;
+  if (!warming) overviewWantedAt = now;
   const entry = JSON.stringify([scope, project]);
   const key = overviewKey(scope, now);
   const cached = overviewCache.get(entry);
@@ -2258,31 +2257,35 @@ function projectTallyFor(instance, cards, stages, now, queue) {
 // After the cards or a scheduler pass changed, build the live overview before
 // the next poll asks for it, while someone has the board open.
 function warmOverview() {
-  if (Date.now() - overviewWantedAt > 120_000) return;
+  if (!overviewWantedAt || Date.now() - overviewWantedAt > 120_000) return;
+  // Consume demand once. A background build is not another viewer poll.
+  overviewWantedAt = 0;
   setImmediate(() => {
-    try { overviewFor("live"); } catch (error) { console.error(`Night Shift overview warm-up failed: ${error.message}`); }
+    try { overviewFor("live", { warming: true }); } catch (error) { console.error(`Night Shift overview warm-up failed: ${error.message}`); }
   });
 }
 
 function buildOverviewBody(scope, now, project = null) {
+  const releases = store.listReleases();
+  const manifests = new Map(releases.map(release => [release.workflowSha256, release.manifest]));
   const instances = store.listInstances().map((instance) => {
     if (instance.status === "archived") return instance;
-    if (!overviewDetails(instance, scope, now, project)) return withInstanceLinks(instance);
+    if (!overviewDetails(instance, scope, now, project)) return withInstanceLinks(instance, manifests);
     return withInstanceLinks({
       ...instance,
       contentItems: store.listContentItems(instance.id),
       contentItemRuns: store.listContentItemRuns(instance.id),
       stageRuns: store.listStageRuns(instance.id),
-    });
+    }, manifests);
   });
   const visible = instances.filter((instance) => instance.status !== "archived");
-  const cards = visibleCards(cardCache, visible);
+  const cards = visibleCards(cardCache, visible, instances);
   // 需要你 is scope-independent: every project that is not shelved.
   const needsYouBody = buildNeedsYou({
     store,
     instances: visible,
     cards,
-    releases: store.listReleases(),
+    releases,
     pending: needsYou.pendingList(),
   });
   const restart = gatewayRestartForBoard(gatewayRestart.snapshot());
@@ -2299,8 +2302,11 @@ function buildOverviewBody(scope, now, project = null) {
       instances,
       queue,
       tallyFor: (instance, own, stages) => projectTallyFor(instance, own, stages, now, queue),
-      cards: cards.map(cardLinker()),
-      releases: store.listReleases().map(withWorkflowLinks),
+      // Tallies still see workflow-call state for every card. Per-card links
+      // and human attempts are only used by rows returned to the viewer.
+      cards: overviewCards(cards, visible),
+      presentCard: card => ({ ...card, humanAttempt: publicHumanAttempt(store.getHumanAttempt(card.id)), links: cardLinks(card.id) }),
+      releases: releases.map(withWorkflowLinks),
       operationsFor: (instanceId) => store.listExternalOperations(instanceId),
       skippedFor: (instanceId) => store.listSkippedContentItems(instanceId),
     }),
@@ -2308,8 +2314,8 @@ function buildOverviewBody(scope, now, project = null) {
   };
 }
 
-function withInstanceLinks(instance) {
-  const control = { ...store.getInstanceControl(instance.id), queue: projectQueue.get(instance.id) ?? null, concurrency: projectConcurrency(instance), agentModel: resolveAgentModel(store, instance.id) };
+function withInstanceLinks(instance, manifests = null) {
+  const control = { ...store.getInstanceControl(instance.id), queue: projectQueue.get(instance.id) ?? null, concurrency: projectConcurrency(instance, manifests?.get(instance.workflowSha256)), agentModel: resolveAgentModel(store, instance.id) };
   return { ...instance, calls: publicCallSummary(store, instance.id), governance: normalizeProjectGovernance(instance), control, links: projectLinks(instance.id) };
 }
 
@@ -2324,11 +2330,22 @@ function cardLinker() {
   return (card) => withCardLinks(card, summaries);
 }
 
+function overviewCards(cards, instances) {
+  const summaries = new Map(instances.map(instance => [instance.id, instance.calls]));
+  return cards.map(card => withCallState(card, summaries));
+}
+
 function withCardLinks(card, summaries = new Map()) {
+  return { ...withCallState(card, summaries), humanAttempt: publicHumanAttempt(store.getHumanAttempt(card.id)), links: cardLinks(card.id) };
+}
+
+function withCallState(card, summaries) {
   const id = cardInstanceId(card);
   if (id && !summaries.has(id)) summaries.set(id, publicCallSummary(store, id));
   const call = id ? summaries.get(id).filter(call => call.cardId === card.id).at(-1) : null;
-  return { ...card, ...(call ? { metadata: { ...card.metadata, automation: { ...card.metadata?.automation, workflowCall: { iteration: call.iteration, state: call.state, blocked: call.blocked, reason: call.reason } } } } : {}), humanAttempt: publicHumanAttempt(store.getHumanAttempt(card.id)), links: cardLinks(card.id) };
+  if (!call) return card;
+  const workflowCall = { iteration: call.iteration, state: call.state, blocked: call.blocked, reason: call.reason };
+  return { ...card, metadata: { ...card.metadata, automation: { ...card.metadata?.automation, workflowCall } } };
 }
 
 function cardInstanceId(card) {
@@ -2337,15 +2354,18 @@ function cardInstanceId(card) {
     null;
 }
 
-function visibleCards(cards, instances) {
+function visibleCards(cards, instances, all = store.listInstances()) {
+  const roots = new Map();
   const archived = new Set(
-    store.listInstances()
+    all
       .filter((instance) => instance.status === "archived")
       .map((instance) => instance.id),
   );
   const visible = new Set(instances.map((instance) => instance.id));
   return cards.filter((card) => {
-    const instanceId = store.rootInstanceId(cardInstanceId(card));
+    const id = cardInstanceId(card);
+    if (!roots.has(id)) roots.set(id, store.rootInstanceId(id));
+    const instanceId = roots.get(id);
     return !instanceId || visible.has(instanceId) || !archived.has(instanceId);
   });
 }
