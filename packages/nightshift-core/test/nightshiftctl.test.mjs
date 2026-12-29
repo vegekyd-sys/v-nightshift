@@ -27,6 +27,18 @@ test("operations authorize-recovery sends a bounded explicit request to the offi
   assert.equal(observed.body.authorization, "existing budget approval");
 });
 
+test("operations reserve refuses an all-zero placeholder hash before any request is sent", async t => {
+  let observed = 0;
+  const server = createServer((req, res) => { observed += 1; res.setHeader("content-type", "application/json"); res.end(JSON.stringify({})); });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const failure = await execFileAsync(process.execPath, ["scripts/nightshiftctl.mjs", "operations", "reserve", "card-1", "--request-hash", "0".repeat(64)], { cwd: root, env: { ...process.env, NIGHTSHIFT_URL: `http://127.0.0.1:${server.address().port}` } })
+    .then(() => null, error => error);
+  assert.ok(failure, "placeholder hash must fail");
+  assert.match(failure.stderr, /placeholder/i);
+  assert.equal(observed, 0);
+});
+
 // nightshiftctl is an HTTP client of the Night Shift service. Operators and
 // agents parse its output, so stderr must stay empty on success. It used to
 // load the SQLite store through the package index and print Node's

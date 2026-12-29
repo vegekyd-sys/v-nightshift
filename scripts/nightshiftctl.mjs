@@ -41,7 +41,8 @@ const USAGE = [
   "cards approve-all <card-id> [<card-id> …] --evidence <text> [--actor V]",
   "cards retry <card-id> [--actor V] [--note <text>] [--allow-new-operation]",
   "cards takeover <card-id> --reason <text> [--actor V] | human-complete <card-id> [--actor V]",
-  "operations reserve|checkpoint <card-id>",
+  "operations reserve <card-id> --request-hash <64-char-sha256> (compute the SHA-256 of the exact external request, never a placeholder)",
+  "operations checkpoint <card-id> --status <reserved|executing|succeeded|failed|unknown> [--external-task-id <id>] [--checkpoint-json <json>] [--result-json <json>]",
   "operations authorize-recovery <card-id> --failed-operation <key> --request-hash <sha256> --reason <text> --authorization <ref> --evidence <ref> [--actor V]",
   "governance audit [--refresh] | archive|restore <manifest.json> [--apply]",
   "storage retention [--apply]",
@@ -392,6 +393,7 @@ async function run(input) {
     if (action === "reserve") {
       const requestHash = option(input, "--request-hash");
       if (!/^[a-f0-9]{64}$/i.test(requestHash ?? "")) throw new Error("--request-hash must be a SHA-256 hex digest");
+      if (/^0{64}$/.test(requestHash)) throw new Error("--request-hash is an all-zero placeholder; compute the SHA-256 of the exact external request before reserving");
       return api(`/api/cards/${encodeURIComponent(subject)}/operations/reserve`, {
         body: JSON.stringify({ requestHash: requestHash.toLowerCase() }),
         method: "POST",

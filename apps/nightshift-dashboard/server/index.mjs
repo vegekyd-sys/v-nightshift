@@ -1,4 +1,5 @@
 import { publicCallSummary } from "../../../packages/nightshift-core/src/workflow-calls.mjs";
+import { reservableRequestHash } from "../../../packages/nightshift-core/src/operation-recovery.mjs";
 import { activeCardCount, warmupAdmission } from "./active-card-count.mjs";
 import { DispatchHoldLedger, dispatchHoldReason } from "./dispatch-hold-ledger.mjs";
 import { buildOverview, overviewDetails } from "./overview.mjs";
@@ -897,8 +898,11 @@ async function handleApi(request, response, url) {
     const idempotencyKey = existingOperation?.idempotencyKey ?? operationKeys.preferredIdempotencyKey;
     const body = await bodyJson(request);
     if (operationMatch[2] === "reserve") {
-      if (!/^[a-f0-9]{64}$/i.test(body.requestHash ?? "")) {
-        json(response, 422, { error: "requestHash must be a SHA-256 hex digest" });
+      let requestHash;
+      try {
+        requestHash = reservableRequestHash(body.requestHash);
+      } catch (error) {
+        json(response, error.statusCode ?? 422, { error: error.message });
         return;
       }
       json(response, 200, store.reserveExternalOperation({
@@ -907,7 +911,7 @@ async function handleApi(request, response, url) {
         contentItemId: context.contentItemId,
         stageId: context.stageId,
         ownerCardId: cardId,
-        requestHash: body.requestHash.toLowerCase(),
+        requestHash,
       }));
       return;
     }

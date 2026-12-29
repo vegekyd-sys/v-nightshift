@@ -1107,6 +1107,9 @@ export class NightShiftStore {
 
   reserveOperationRecord(operation, now = new Date()) {
     const timestamp = now.toISOString();
+    if (typeof operation.requestHash !== "string" || !operation.requestHash.trim() || /^0{64}$/i.test(operation.requestHash)) {
+      throw new Error("requestHash must identify the exact external request (placeholder hashes are rejected)");
+    }
     const existing = this.getExternalOperation(operation.idempotencyKey);
     if (existing) {
       if (existing.requestHash !== operation.requestHash) {

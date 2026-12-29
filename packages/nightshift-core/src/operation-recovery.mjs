@@ -3,6 +3,21 @@ import { operationResultHash } from "./external-operation-completion.mjs";
 import { durationMs } from "./workflow-call-contract.mjs";
 
 export const RECOVERY_EVENT = "external-operation.recovery-authorized";
+
+// A worker once called reserve with an all-zero hash while inspecting the CLI
+// usage; the ledger kept that placeholder and then refused the real request
+// under the same key (DSTYLE-1228-18, 2026-12-29). A placeholder is never a
+// request identity, so reject it before anything is written.
+export function reservableRequestHash(requestHash) {
+  if (typeof requestHash !== "string" || !/^[a-f0-9]{64}$/i.test(requestHash)) {
+    throw Object.assign(new Error("requestHash must be a SHA-256 hex digest"), { statusCode: 422 });
+  }
+  const normalized = requestHash.toLowerCase();
+  if (/^0{64}$/.test(normalized)) {
+    throw Object.assign(new Error("requestHash is an all-zero placeholder; compute the SHA-256 of the exact external request before reserving"), { statusCode: 422 });
+  }
+  return normalized;
+}
 const reject = message => { throw Object.assign(new Error(message), { statusCode: 409 }); };
 const sameItem = (a, b) => (a ?? null) === (b ?? null);
 // An identical supplier readback may advance updatedAt; that is not a changed

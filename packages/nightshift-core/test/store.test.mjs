@@ -140,6 +140,8 @@ test("external operation ledger deduplicates side effects and preserves terminal
     ownerCardId: "card-1",
     requestHash: "request-sha",
   };
+  assert.throws(() => store.reserveExternalOperation({ ...operation, requestHash: "0".repeat(64) }), /placeholder/i);
+  assert.equal(store.getExternalOperation(operation.idempotencyKey), null);
   assert.equal(store.reserveExternalOperation(operation).reused, false);
   assert.equal(store.reserveExternalOperation(operation).reused, true);
   assert.throws(() => store.reserveExternalOperation({ ...operation, requestHash: "changed" }), /different request hash/i);
