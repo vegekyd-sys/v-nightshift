@@ -27,7 +27,7 @@ export async function runSchedulerPass({
   // store lists by last update, which on V (2026-09-29) handed the few free
   // starts to whichever project had just moved, usually the newest: the batch
   // started at 11:49 sat queued behind ones that arrived four hours later.
-  const instances = store.listInstances().filter((instance) => instance.status === "active")
+  const instances = store.listInstances({ activeOnly: true }).filter((instance) => instance.status === "active")
     .sort((a, b) => Number(store.getInstanceControl(b.id).automaticDispatch) - Number(store.getInstanceControl(a.id).automaticDispatch) ||
       byQueueOrder(store)(a, b));
   const nowMs = Date.now();
@@ -153,15 +153,21 @@ function runIsLive(run, nowMs) {
  * re-parsing them was the service's largest ongoing cost on the Gateway.
  */
 export function schedulerCardIds(store, activeInstances = null, { fullSweep = true, nowMs = Date.now() } = {}) {
-  const activeIds = new Set((activeInstances ?? store.listInstances().filter((instance) => instance.status === "active"))
+  const activeIds = new Set((activeInstances ?? store.listInstances({ activeOnly: true }).filter((instance) => instance.status === "active"))
     .map((instance) => instance.id));
   const ids = [];
-  for (const instance of store.listInstances({ includeInternal: true })) {
+  // Only inspect the full ledger of an active root, its descendants, or a
+  // project still draining. Other Store implementations use the original path.
+  const draining = store.runningProjects
+    ? new Set(store.runningProjects().filter(run => runIsLive(run, nowMs)).map(run => run.instanceId))
+    : null;
+  for (const instance of store.schedulerProjects?.() ?? store.listInstances({ includeInternal: true })) {
+    const active = activeIds.has(store.rootInstanceId?.(instance.id) ?? instance.id);
+    if (!active && draining && !draining.has(instance.id)) continue;
     const runs = [...store.listStageRuns(instance.id), ...store.listContentItemRuns(instance.id)];
+    if (!active && !runs.some((run) => runIsLive(run, nowMs))) continue;
     const runCardIds = new Set(runs.map(run => run.cardId));
     const ledger = store.listActionCardIds?.(instance.id) ?? [];
-    const include = activeIds.has((store.rootInstanceId?.(instance.id) ?? instance.id)) || runs.some((run) => runIsLive(run, nowMs));
-    if (!include) continue;
     for (const run of runs) {
       if (typeof run.cardId !== "string" || !run.cardId) continue;
       if (!fullSweep && SETTLED_RUN.has(run.status)) continue;

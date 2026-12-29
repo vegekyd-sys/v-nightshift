@@ -576,11 +576,27 @@ export class NightShiftStore {
     return { ...instanceRow(row, approvals), ...(this.callForChild(id) ? { invocation: this.callForChild(id) } : {}) };
   }
 
-  listInstances({ includeInternal = false } = {}) {
+  listInstances({ includeInternal = false, activeOnly = false } = {}) {
     return this.db
-      .prepare(`SELECT * FROM instances ${includeInternal ? "" : "WHERE id NOT IN (SELECT child_id FROM workflow_calls)"} ORDER BY updated_at DESC`)
+      .prepare(`SELECT * FROM instances WHERE 1
+        ${includeInternal ? "" : "AND id NOT IN (SELECT child_id FROM workflow_calls)"}
+        ${activeOnly ? "AND status = 'active'" : ""} ORDER BY updated_at DESC`)
       .all()
       .map((row) => instanceRow(row, this.listApprovals(row.id)));
+  }
+
+  // Do not materialize every project's inputs, approvals, summaries and failures
+  // to decide which projects need a board read. Keep timestamp parsing in JS.
+  schedulerProjects() {
+    return this.db.prepare("SELECT id FROM instances ORDER BY updated_at DESC").all();
+  }
+
+  runningProjects() {
+    return this.db.prepare(`
+      SELECT instance_id AS instanceId, status, updated_at AS updatedAt FROM stage_runs WHERE status='running'
+      UNION ALL
+      SELECT instance_id AS instanceId, status, updated_at AS updatedAt FROM content_item_runs WHERE status='running'
+    `).all();
   }
 
   listCalls(parentId) {

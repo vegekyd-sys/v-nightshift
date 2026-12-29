@@ -85,3 +85,28 @@ test("failed reads can retry; simultaneous callers coalesce; governance can stil
   assert.equal(calls.length, 3);
   assert.equal(calls.at(-1), undefined);
 });
+
+test("warming the overview never renews viewer interest or rebuilds twice for one poll", () => {
+  let now = 1_000_000, builds = 0;
+  const tasks = [];
+  const block = source.slice(source.indexOf("const overviewCache ="), source.indexOf("function buildOverviewBody("));
+  const api = vm.runInNewContext(`
+    let lastSchedulerAt = 0, cardsUpdatedAt;
+    ${block}
+    ({ view: () => overviewFor("live"), tick() { lastSchedulerAt++; warmOverview(); } })
+  `, { Date: { now: () => now }, setImmediate: f => tasks.push(f), console,
+    store: { db: { prepare: () => ({ get: () => ({}) }) } },
+    needsYou: { pendingList: () => [] }, gatewayRestart: {snapshot: () => ({})},
+    buildOverviewBody: () => ++builds });
+  const step = ms => { now += ms; api.tick(); tasks.splice(0).forEach(fn => fn()); };
+  step(1000);
+  assert.equal(builds, 0);
+  api.view();
+  step(15000);
+  assert.equal(builds, 2);
+  for (let i=0;i<15;i++) step(15000);
+  assert.equal(builds, 2);
+  api.view();
+  step(121000);
+  assert.equal(builds, 3);
+});
