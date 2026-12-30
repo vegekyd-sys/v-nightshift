@@ -12,6 +12,9 @@ export class DispatchAdmission {
     this.starts = [];
     this.restored = !foreground;
     this.pendingSince = null;
+    this.inspection = null;
+    this.rejectPendingProbe = false;
+    this.reopenAllowance = null;
     this.lastAt = null;
     this.pass = null;
     this.balance = 0;
@@ -29,11 +32,54 @@ export class DispatchAdmission {
     this.overOneSecond = 0;
   }
 
+  observeGatewayLifecycle(event, before, after) {
+    // Host-thaw recovery can try the Gateway's idle check every 30 s.
+    // "preparing" -> "accepting" rolls back an inspection on a busy boot.
+    // Always revoke this pass. Keep the pressure history behind a closed
+    // gate only for that very short case, never through drain or disconnect.
+    const at = this.now();
+    if (
+      event.type === "suspended" &&
+      event.phase === "preparing" &&
+      before === "up" &&
+      after.status === "holding" &&
+      after.hold?.fromBootId &&
+      !this.inspection &&
+      this.mode !== "hold" &&
+      this.pendingSince === null
+    ) {
+      if (this.pass) this.pass.ceiling = 0;
+      this.inspection = { at, bootId: after.hold.fromBootId, reopened: null };
+      return;
+    }
+    const check = this.inspection;
+    if (
+      check &&
+      check.reopened === null &&
+      event.type === "accepting" &&
+      before === "holding" &&
+      after.status === "up" &&
+      event.bootId === check.bootId &&
+      at >= check.at &&
+      at - check.at < 500
+    ) {
+      check.reopened = at;
+      return;
+    }
+    if (check || after.status !== "up" || event.type === "disconnected") this.invalidate("gateway-restart");
+  }
+
   beginProbe() {
+    // The service serializes probes. A new one supersedes a previously
+    // abandoned call (a Gateway error need not reach observe()).
+    this.rejectPendingProbe = false;
     this.pendingSince = this.now();
   }
 
   invalidate(reason) {
+    if (reason === "gateway-restart" && this.pendingSince !== null) this.rejectPendingProbe = true;
+    this.inspection = null;
+    this.reopenAllowance = null;
     this.balance = 0;
     this.quietSince = null;
     this.mode = "hold";
@@ -44,14 +90,25 @@ export class DispatchAdmission {
   // Called after each normal capacity probe, never by a health request.
   observe(pressure) {
     const at = this.now();
+    const probeBegan = this.pendingSince;
     this.pendingSince = null;
-    const gap = this.lastAt === null ? Infinity : at - this.lastAt;
+    let gap = this.lastAt === null ? Infinity : at - this.lastAt;
     this.lastAt = at;
     if (Number.isFinite(pressure.lastProbe?.latencyMs)) {
       this.probes++;
       if (pressure.lastProbe.latencyMs > 1000) this.overOneSecond++;
       this.latencies.push(pressure.lastProbe.latencyMs);
       if (this.latencies.length > 180) this.latencies.shift();
+    }
+    const inspection = this.inspection;
+    this.inspection = null;
+    this.reopenAllowance = null;
+    if (
+      this.rejectPendingProbe ||
+      (inspection &&
+        (inspection.reopened === null || probeBegan === null || probeBegan < inspection.reopened || at < probeBegan))
+    ) {
+      return this.invalidate("gateway-restart");
     }
     const reason = this.blocker(pressure);
     const deferred = reason === "feishu-deferred";
@@ -63,6 +120,14 @@ export class DispatchAdmission {
       this.restored = true;
     }
     if (gap < 0 || gap > this.guard.probeMaxAgeMs) this.invalidate("probe-gap");
+    else if (inspection) {
+      // Neither the pacing clock nor the quiet clock earns the closed time.
+      // The first post-reopen observation can admit at most one launch.
+      const closedMs = inspection.reopened - inspection.at;
+      gap = Math.max(0, gap - closedMs);
+      if (this.quietSince !== null) this.quietSince += closedMs;
+      this.reopenAllowance = 1;
+    }
     if (deferred) {
       // A confirmed same-session follow-up is still foreground work. After
       // two minutes without fresh arrivals require another quiet minute,
@@ -134,10 +199,18 @@ export class DispatchAdmission {
     }
     if (foreground === "feishu-deferred") {
       const { hostPressure: host, agentDbPressure: db } = pressure;
-      if (!(sample.latencyMs < 500 && pressure.harmCeiling === null &&
-          db?.slowAdmissions === 0 && typeof db.foregroundBusy === "boolean" &&
+      if (
+        !(
+          sample.latencyMs < 500 &&
+          pressure.harmCeiling === null &&
+          db?.slowAdmissions === 0 &&
+          typeof db.foregroundBusy === "boolean" &&
           host?.availableMiB > host.admissionReserveMiB + host.totalMiB * 0.05 &&
-          host.ioFullAvg10 < 10 && host.swapOutPagesPerSecond === 0)) return "feishu-queue";
+          host.ioFullAvg10 < 10 &&
+          host.swapOutPagesPerSecond === 0
+        )
+      )
+        return "feishu-queue";
       return foreground;
     }
     return null;
@@ -147,10 +220,12 @@ export class DispatchAdmission {
     this.starts = this.starts.filter((t) => at - t < 300_000);
     const last30s = this.starts.filter((t) => at - t < 30_000).length;
     const last5m = this.starts.length;
-    const credits = Math.floor(this.balance + 1e-9);
+    if (this.inspection) return { last30s, last5m, available: 0, reason: "gateway-restart" };
+    const credits = Math.min(this.reopenAllowance ?? 2, Math.floor(this.balance + 1e-9));
     const rollingLimit = this.mode === "deferred" ? 1 : 4;
     const reason =
-      this.reason ?? (last30s >= rollingLimit ? "starts-30s" : last5m >= 24 ? "starts-5m" : credits === 0 ? "start-pacing" : null);
+      this.reason ??
+      (last30s >= rollingLimit ? "starts-30s" : last5m >= 24 ? "starts-5m" : credits === 0 ? "start-pacing" : null);
     return { last30s, last5m, available: reason ? 0 : Math.min(credits, rollingLimit - last30s, 24 - last5m), reason };
   }
 
@@ -213,6 +288,7 @@ export class DispatchAdmission {
           if (accelerated) this.acceleratedStarts += confirmed;
           if (deferred) this.deferredStarts += confirmed;
         }
+        if (charged && this.reopenAllowance !== null) this.reopenAllowance = 0;
         pass.running += charged;
         this.guard.consumeStarts(charged);
         this.balance = Math.max(0, this.balance - charged);
@@ -225,7 +301,7 @@ export class DispatchAdmission {
     const values = this.latencies.toSorted((a, b) => a - b);
     const pct = (p) => values[Math.ceil(p * values.length) - 1] ?? null;
     return {
-      mode: this.mode,
+      mode: this.inspection ? "hold" : this.mode,
       ...this.limits(this.now()),
       sent: this.sent,
       started: this.started,

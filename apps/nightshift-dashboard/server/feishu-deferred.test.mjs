@@ -19,6 +19,7 @@ const done =
   "1000.240000 node[1]: [feishu] [firsttext-e2e.1] " +
   JSON.stringify({
     chatId: "oc_test",
+    sessionKey: "one-session",
     inboundMessageId: "om_test",
     sentAtMs: 999_600,
     receivedAtMs: 1_000_050,
@@ -244,4 +245,53 @@ test("a shorter configured journal window must not leave an unseen interval", as
   f.time += 60_000;
   f.reader.observeJournal([], f.time, 30_000);
   assert.equal(f.reader.read(), "feishu-queue");
+});
+
+function sameLane(f, index, { session = "one-session", chat = "oc_test", token, message, acknowledge = true } = {}) {
+  const id = message ?? "om_follow" + index;
+  const payload = JSON.stringify({ rawEnvelope: JSON.stringify({ event: { message: { message_id: id } } }) });
+  f.db
+    .prepare("INSERT INTO channel_ingress_events VALUES(?,?,?,?,?,?,?,?,?)")
+    .run(queue, "claimed", 1_000_000 + index, null, token ?? "token-" + index, 1_000_020, 0, "chat:" + chat, payload);
+  if (acknowledge)
+    f.lines.push(
+      queued.replace("om_test", id),
+      done.replace("om_test", id).replace("one-session", session).replace("oc_test", chat),
+    );
+}
+
+test("verify every queued message on the same conversation and stop immediately as the first is adopted", async (t) => {
+  const f = setup(t);
+  sameLane(f, 1);
+  sameLane(f, 2);
+  assert.equal(await f.settle(), "feishu-deferred");
+  f.db
+    .prepare("UPDATE channel_ingress_events SET status='completed',completed_at=? WHERE claim_token='initial'")
+    .run(f.time);
+  assert.equal(f.reader.read(), "feishu-queue");
+  for (let j = 0; j < 8; j++) {
+    f.time += 15000;
+    await f.tick();
+  }
+  assert.equal(f.reader.read(), "feishu-deferred");
+  f.db.exec("UPDATE channel_ingress_events SET attempts=1 WHERE claim_token='token-2'");
+  assert.equal(f.reader.read(), "feishu-queue");
+});
+
+test("multiple sessions, reused proofs, missing records and more than eight claims keep the global hold", async (t) => {
+  for (const option of [
+    { session: "second" },
+    { session: "" },
+    { chat: "oc_else" },
+    { message: "om_test" },
+    { token: "initial" },
+    { acknowledge: false },
+  ]) {
+    const f = setup(t);
+    sameLane(f, 1, option);
+    assert.equal(await f.settle(), "feishu-queue");
+  }
+  const f = setup(t);
+  for (let j = 1; j < 9; j++) sameLane(f, j);
+  assert.equal(await f.settle(), "feishu-queue");
 });

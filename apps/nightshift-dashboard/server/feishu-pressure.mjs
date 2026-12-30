@@ -74,7 +74,7 @@ export function createForegroundReader({ path, accounts = ["default"], now = Dat
           const row = query.get({ ":queue": queue });
           if (row.pending !== null) queued = true;
           if (!queued && row.claimed !== null) {
-            // Never treat a crowd of queued users as a single follow-up.
+            // Never combine deferred conversations across accounts.
             if (deferred) queued = true;
             else {
               deferred = receipts.match(db, queue, row.claimed, at);

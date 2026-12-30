@@ -288,7 +288,7 @@ changeScheduler.start();
 workboard.onGatewayLifecycle((event) => {
   const before = gatewayRestart.snapshot().status;
   const after = gatewayRestart.observe(event);
-  if (after.status !== "up" || event.type === "disconnected") admission.invalidate("gateway-restart");
+  admission.observeGatewayLifecycle(event, before, after);
   if (after.status !== before) console.log(`Night Shift Gateway ${event.type}: ${before} -> ${after.status}`);
   if (after.status === "resuming") changeScheduler.enqueueAfter("gateway.resume", Math.max(0, Date.parse(after.resume.resumeAt) - Date.now()));
 });

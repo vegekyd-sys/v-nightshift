@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { GatewayRestartHold } from "../../../packages/nightshift-core/src/gateway-restart-hold.mjs";
 import { DispatchAdmission } from "./dispatch-admission.mjs";
 import { DispatchPressureGuard } from "./dispatch-pressure-guard.mjs";
 import { WorkboardGatewayAdapter } from "../../../packages/nightshift-core/src/workboard-gateway-adapter.mjs";
@@ -31,7 +32,16 @@ function fixture(history = []) {
       error,
       latencyMs: ms,
       agentDbPressure: { at, level: "green", foregroundBusy: false, slowAdmissions: 0, ...db },
-      hostPressure: { at, enabled: true, ioFullAvg10: 0, swapOutPagesPerSecond: 0, availableMiB: 24000, admissionReserveMiB: 12500, totalMiB: 64000, ...host },
+      hostPressure: {
+        at,
+        enabled: true,
+        ioFullAvg10: 0,
+        swapOutPagesPerSecond: 0,
+        availableMiB: 24000,
+        admissionReserveMiB: 12500,
+        totalMiB: 64000,
+        ...host,
+      },
     });
     admission.observe(pressure);
     return pressure;
@@ -365,4 +375,168 @@ test("a deferred launch waits a full 30s from its receipt, including an RPC betw
   f.admission.endPass();
   f.advance(5);
   assert.equal(f.admission.beginPass().availableStarts, 1);
+});
+
+function lifecycle(f) {
+  const hold = new GatewayRestartHold({
+    store: { getServiceState: () => null, setServiceState: () => {} },
+    now: () => f.time,
+  });
+  const notify = (event) => {
+    const before = hold.snapshot().status;
+    const after = hold.observe(event);
+    f.ready = after.status === "up";
+    f.admission.observeGatewayLifecycle(event, before, after);
+  };
+  notify({ type: "connected", bootId: "a" });
+  const close = () => notify({ type: "suspended", phase: "preparing" });
+  const reopen = (duration = 35, bootId = "a") => {
+    f.time += duration;
+    notify({ type: "accepting", bootId });
+  };
+  const fresh = (ms = 10, elapsed = 3000) => {
+    f.time += elapsed;
+    f.admission.beginProbe();
+    f.probe({ ms });
+  };
+  return { notify, close, reopen, fresh };
+}
+
+test("30s same-boot idle inspections cannot starve a continuous green minute or mint credits", async () => {
+  for (const deferred of [false, true]) {
+    const f = fixture(),
+      g = lifecycle(f);
+    if (deferred) f.foreground = "feishu-deferred";
+    const receipts = [];
+    for (let sec = 5; sec <= 300; sec += 5) {
+      const boundary = f.time + 5000;
+      if (sec % 30 === 0) {
+        f.time += 2000;
+        g.close();
+        assert.equal(f.admission.snapshot().available, 0);
+        g.reopen();
+        assert.equal(f.admission.snapshot().available, 0);
+      }
+      g.fresh(12, boundary - f.time);
+      if (sec % 15 === 0) {
+        const n = f.admission.beginPass().availableStarts;
+        if (sec % 30 === 0) assert.ok(n <= 1);
+        if (n) for (const _ of (await f.launch()).started) receipts.push(sec);
+        f.admission.endPass();
+      }
+    }
+    const s = f.admission.snapshot();
+    if (deferred) {
+      assert.deepEqual(receipts, [75, 120, 165, 210, 255, 300]);
+      assert.equal(s.deferredStarts, 6);
+      assert.equal(s.acceleratedStarts, 0);
+      assert.ok(receipts.every((at, i) => !i || at - receipts[i - 1] >= 30));
+    } else {
+      assert.ok(s.acceleratedStarts >= 12);
+      assert.ok(receipts.length > 20 && receipts.length <= 24);
+      assert.ok(receipts.every((at) => receipts.filter((x) => x <= at && x > at - 30).length <= 4));
+    }
+  }
+});
+
+test("withdraw the entire open pass during an inspection, even if it rolls back before sending", async () => {
+  const f = fixture(),
+    g = lifecycle(f);
+  f.advance(75);
+  assert.equal(f.admission.beginPass().availableStarts, 2);
+  f.atConnect = () => {
+    g.close();
+    g.reopen();
+  };
+  assert.equal((await f.launch()).started.length, 0);
+  f.admission.endPass();
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.admission.endPass();
+  g.fresh();
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+  f.admission.endPass();
+  f.advance(5);
+  assert.equal(f.admission.snapshot().mode, "fast");
+});
+
+test("a probe started before a closure cannot reopen admission", () => {
+  const f = fixture(),
+    g = lifecycle(f);
+  f.advance(75);
+  f.admission.beginProbe();
+  g.close();
+  g.reopen();
+  f.probe();
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.admission.endPass();
+  g.fresh();
+  assert.equal(f.admission.snapshot().mode, "normal");
+});
+
+test("long or committed suspensions, a new boot, poor signals and gaps lose all acceleration", () => {
+  for (const action of [
+    "long",
+    "draining",
+    "prepared",
+    "newBoot",
+    "disconnect",
+    "gap",
+    "newArrival",
+    "latency",
+    "shutdown",
+  ]) {
+    const f = fixture(),
+      g = lifecycle(f);
+    f.advance(75);
+    g.close();
+    if (action === "draining" || action === "prepared") g.notify({ type: "suspended", phase: action });
+    if (action === "disconnect") g.notify({ type: "disconnected" });
+    if (action === "shutdown") g.notify({ type: "shutdown" });
+    g.reopen(action === "long" ? 500 : 35, action === "newBoot" ? "b" : "a");
+    if (action === "newArrival") f.foreground = "feishu-queue";
+    g.fresh(action === "latency" ? 1100 : 12, action === "gap" ? 15000 : 3000);
+    assert.notEqual(f.admission.snapshot().mode, "fast", action);
+    if (["newBoot", "latency", "newArrival"].includes(action))
+      assert.equal(f.admission.beginPass().availableStarts, 0, action);
+  }
+});
+
+test("only one start can spend the first fresh probe even across passes; no credit for time closed", async () => {
+  const f = fixture(),
+    g = lifecycle(f);
+  f.advance(55);
+  g.close();
+  g.reopen(400);
+  g.fresh(18, 4600);
+  assert.equal(f.admission.snapshot().mode, "normal");
+  f.advance(20);
+  assert.equal(f.admission.snapshot().available, 2);
+  g.close();
+  g.reopen();
+  g.fresh();
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+  assert.equal((await f.launch()).started.length, 1);
+  f.admission.endPass();
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.admission.endPass();
+  f.advance(5);
+  assert.ok(f.admission.snapshot().available > 0);
+});
+
+test("a probe gap or a second closure cannot reuse a prior inspection", () => {
+  for (const action of ["late", "second", "clock", "unknown"]) {
+    const f = fixture(),
+      g = lifecycle(f);
+    f.advance(75);
+    g.close();
+    if (action === "unknown") g.notify({ type: "suspended", phase: null });
+    g.reopen(action === "clock" ? -1 : 40);
+    if (action === "second") {
+      g.close();
+      g.reopen();
+    }
+    g.fresh(12, action === "late" ? 11000 : 4000);
+    assert.equal(f.admission.snapshot().mode, "normal");
+    assert.equal(f.admission.snapshot().available, 1);
+  }
 });
