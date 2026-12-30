@@ -1,5 +1,6 @@
 # Changelog
 
+- #54 fix(dispatch): 对照飞书释放通道、分发终态与入口领取凭证。仅有一条已确认排入同会话的补充消息时，经过安静期和连续健康检查后每 30 秒最多新派一张。新到消息、交接和信号失效仍会暂停派单。
 - #53 perf(dispatch): 取消按卡龄占用的预热位。按实际启动频率、Gateway、主机、Agent DB 和飞书入口状态控制派单，连接就绪后发出请求前再次复查，保护跨项目额度和重启恢复。
 - #52 perf(dispatch): 调度只展开活跃项目、子流程和仍在收尾的运行。看板后台刷新不再自行续期，只给返回的卡片补链接和人工接管记录。
 - #44 feat(model): 夜班可以单独设置 Agent 会话的模型（`nightshiftctl model` 设夜班默认，`nightshiftctl projects model <id>` 设单个项目，项目优先；都不设时跟随 V 的默认模型，派卡请求不变）。派卡前用 Gateway 原生 `sessions.patch` 把模型钉在卡片会话上，唤醒、重试、重启恢复都沿用；Gateway 的 `modelSelectionScope` 不是 session 时拒绝设置，避免改掉 V 的默认模型。看板 ⋯ 菜单显示当前模型。11/12 14:54 上 V，Gateway 进程未变；上线时未设置任何模型。
