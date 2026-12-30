@@ -13,8 +13,8 @@
 // a card was waiting to start; time with nothing to start is not counted.
 
 // The first brake that holds, in the order they gate a start. `pressure` is
-// DispatchPressureGuard.snapshot(); `warmup` is warmupAdmission().
-export function dispatchHoldReason({ waiting, gatewayStatus = "up", circuitOpen = false, pressure, warmup }) {
+// DispatchPressureGuard.snapshot(); pacing comes from DispatchAdmission.
+export function dispatchHoldReason({ waiting, gatewayStatus = "up", circuitOpen = false, pressure, pacing }) {
   if (!waiting) return null;
   if (gatewayStatus !== "up") return "gateway-restart";
   if (circuitOpen) return "scheduler-circuit";
@@ -41,7 +41,7 @@ export function dispatchHoldReason({ waiting, gatewayStatus = "up", circuitOpen 
   if (pressure.running >= pressure.targetMaxActive) {
     return pressure.harmCeiling !== null && pressure.harmCeiling <= pressure.targetMaxActive ? "harm-ceiling" : "target-max-active";
   }
-  if (warmup && warmup.available === 0) return "warmup";
+  if (pacing?.reason) return pacing.reason;
   if (!pressure.dispatchAllowed) return "awaiting-probe";
   return "starting";
 }

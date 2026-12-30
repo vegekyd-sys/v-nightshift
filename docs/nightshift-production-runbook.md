@@ -40,13 +40,12 @@ Night Shift starts new native cards only while the Gateway host has headroom. Th
 | `NIGHTSHIFT_RESERVED_INTERACTIVE_SLOTS` / `_WORKERS` | — | No longer read (2026-12). They reserved Worker pool room for conversations, but Night Shift's cards run on Codex, outside the pool: on V (2026-11-12..12-03) `worker-queue` and `worker-capacity` never held a start. A drop-in that still sets them is ignored. |
 | `NIGHTSHIFT_HOST_MEMORY_RESERVE_PERCENT` | 40 | Percent of host RAM that must stay available before a new job is admitted. |
 | `NIGHTSHIFT_HOST_MEMORY_RESERVE_MIB` | 4096 | Absolute floor for the same reserve. The larger of the two applies. |
-| `NIGHTSHIFT_AGENT_DB_PRESSURE` | on | Set `0` to stop reading Agent DB lease pressure (below). |
+| `NIGHTSHIFT_AGENT_DB_PRESSURE` | on | Setting `0` disables the probe. Production holds new starts without a fresh green reading. |
 | `NIGHTSHIFT_GATEWAY_UNIT` | `openclaw-gateway` | systemd unit whose journal carries the lease signals. Set it on hosts where the Gateway runs under another unit name. |
 | `NIGHTSHIFT_AGENT_DB_PRESSURE_WINDOW_SECONDS` | 120 | How far back each reading looks. |
 | `NIGHTSHIFT_AGENT_DB_SLOW_ADMISSION_YELLOW` | 3 | Slow lease admissions in the window that stop new starts. |
 | `NIGHTSHIFT_USER_HARM_COOLDOWN_MS` | 900000 | Hold after a lease timeout cut a person's reply. Quiet probes cannot end it early. |
 | `NIGHTSHIFT_ORPHANED_SESSION_MS` | 2700000 | A blocked card whose Agent Session has written nothing for this long is failed as `agent_interrupted` and handed to the stage's retry policy. |
-| `NIGHTSHIFT_WARMUP_WINDOW_MS` / `NIGHTSHIFT_WARMUP_MAX_CARDS` | 90000 / 3 | At most this many Night Shift cards in their first minutes at once; a start waits until one leaves its window (see below). |
 | `NIGHTSHIFT_DISPATCH_START_CREDITS` | 3 | Starts that green probes may save up for the next scheduler pass. Each start is still one green probe; a yellow, red, hold or gap in probing clears them. `1` is the old one start per pass (see "Start credits" below). |
 | `NIGHTSHIFT_DISPATCH_INITIAL_MAX_ACTIVE` | 3 | Concurrency the ramp starts from after a restart or a red probe. |
 | `NIGHTSHIFT_GATEWAY_GREEN_LATENCY_MS` / `_RED_LATENCY_MS` | 250 / 1000 | Round trip of the Gateway probe (below) that pauses growth or halves the target. |
@@ -64,15 +63,17 @@ Every `NIGHTSHIFT_GATEWAY_CAPACITY_PROBE_INTERVAL_MS` (5 s) while a card waits, 
 
 Until 2026-12 the probe called `vlab.workers.status`, the Worker pool's status, and failed closed when the reply lacked Worker fields: with the pool plugin off, Night Shift would have stopped for good. It also held starts while the pool had queued work or no Worker beyond the interactive reserve (`worker-queue`, `worker-capacity`). Night Shift's cards run on Codex, outside the pool, and on V (2026-11-12..12-03) neither ever held a start, so both are gone. `health` is not used either: called every 100 ms it took about 35% of the main thread on V (2026-10-06).
 
-### Warm-up slots
+### Launch pacing and foreground traffic
 
-A card's first minutes are its heaviest on the agent database: its Session is built, context and Skills load, and the first turns are written. On V on 2026-09-29, 10 of the 14 Night Shift runs cut by Agent DB lease timeouts were in their first 5 minutes, and the worst clusters followed 5 to 7 starts within 5 minutes. The start budget (3 per 15 s) allowed that, because it spaces starts but does not see how many new cards are still warming up.
+The production board once counted six running cards in their first 90 seconds. This was introduced after Agent DB lease contention interrupted replies in September. Codex starts work immediately. Card age says little about current writes. A card may be waiting for an external operation or may have already finished after a burst. The service ignores the old `NIGHTSHIFT_WARMUP_WINDOW_MS` and `NIGHTSHIFT_WARMUP_MAX_CARDS` settings. Leave existing drop-ins alone for rollback.
 
-A scheduler pass therefore starts at most `NIGHTSHIFT_WARMUP_MAX_CARDS` minus the running cards started within `NIGHTSHIFT_WARMUP_WINDOW_MS`. When that is zero, the next pass is scheduled for the moment the oldest warming card leaves its window. `/api/health` reports it as `dispatchWarmup { warming, maxWarming, windowMs, available, retryAfterMs }`. The other brakes apply on top; this one only spreads starts out.
+* A green, recovered board may start one card, then earn one launch per 15 seconds and keep at most one. A sustained 60 seconds of quiet permits one per 10 seconds and at most two in a pass. Quiet requires heartbeat RTT below 500 ms, memory above the host reserve by another 5% of RAM, no slow Agent DB admissions, no harm ceiling and no evidence of foreground work.
+* At most four launches in a rolling 30 seconds and 24 in five minutes, including short jobs. These are safety bounds, not a target. On production restart, recover the recent Workboard runs from the indexed local DB91 state. No starts until a successful read. The normal Gateway, project, claim, lock and launch interval limits all apply.
+* Production (`NIGHTSHIFT_BOARD=nightshift`) reads only timestamps in the local Gateway's Feishu ingress queues, using indexed read-only statements without a busy wait. Pending or claimed entries stop launches. Hold through the first 15 seconds after adoption. The latest eight completions by arrival order and observed waits cover ordinary out-of-order finishes. Defer acceleration for two minutes after a handoff, plus the quiet interval. Unreadable ingress, host or lease data stops new starts. Other boards never consult production ingress and cannot accelerate.
+* The overlapping journal probe pairs Feishu dispatches with terminal timing records by session and dispatch time. Unmatched dispatches (up to two hours) and recent queued turns suppress acceleration. On restart or a gap, only the missing Feishu interval is read back, up to two hours. If that fails, remain at ordinary speed for two hours. Adoption is earlier than first push. The terminal log is later, so these signals cannot prove exactly when a person sees text. Validate actual receipt, first push and answer times separately.
+* The serialized pass, each session model pin and the final send after connection readiness all check pressure. No new probe RPC is sent. A heartbeat older than 10 seconds, over the configured green latency, an outstanding probe at the green limit, or a lease sample older than 20 seconds prevents a start. A pass may shrink across projects, never grow. Charge only verified starts on receipt. A lost or malformed receipt holds the entire reservation and requires board reconciliation. No mutation is retried by the transport.
 
-The default, 3 cards per 90 s, is Tianyi's choice for throughput (2026-09-29). Most cut runs were 2 to 5 minutes into their run, so a longer window protects more; if lease timeouts stay frequent, lengthen `NIGHTSHIFT_WARMUP_WINDOW_MS` in the drop-in and restart only Night Shift.
-
-When `NIGHTSHIFT_WARMUP_MAX_CARDS` is not set, the limit is 3; V sets 6. A limit of 3 caps starts at two a minute. By Little's law the board then holds at most about 2 × the average card length: about 22 cards with V's 11-minute average, and about 6 while the 3-minute brief cards dominate. (Until 2026-12 an unset limit followed the Worker pool's size, which Night Shift no longer reads.)
+`/api/health` reports `dispatchAdmission` with mode, pacing capacity, reason, rolling counts, requests, confirmed starts, fast starts, unconfirmed reservations and rechecks held. Check `dispatchPressure` for the independent target and green credits. `gateway` counts timed probe replies and those over 1 s since boot. `recentGateway` shows the most recent 180 timed replies in milliseconds, which can span an idle interval. Check errors and host holds separately. There is no probe stream while the board is idle.
 
 ### Start credits
 
@@ -82,17 +83,17 @@ On V (2026-11-26..12-03) that was about one start a minute. With 15-minute cards
 
 Green probes now save their starts, up to `NIGHTSHIFT_DISPATCH_START_CREDITS` (default 3), and the next pass uses them:
 - A start still needs a green probe.
-- The target and the warm-up slots (6 per 90 s on V, about 4 a minute) still cap it.
+- The guard target, independent launch pacing and foreground protection still cap it.
 - Any yellow, red, hold or gap in probing clears what was saved.
 
-Project limits and the queue are unchanged. `/api/health` reports the setting as `dispatchStartCredits`. In the replay candidate (`lab/candidate/nightshift-global-capacity.mjs`, a V-shaped mixed board against origin/main), more cards ran while cards waited: 17.8 → 21.8, and 17.5 → 20.9 with V-like brakes. No pass ever started past the guard's target.
+Project limits and the queue are unchanged. `/api/health` reports the setting as `dispatchStartCredits`. In the original December start-credit replay (before launch pacing), more cards ran while cards waited: 17.8 → 21.8, and 17.5 → 20.9 with V-like brakes. No pass ever started past the guard's target.
 
 ### Why cards are not starting
 
 Each brake decides on its own, so the service keeps a ledger of the time cards spent waiting to start, by the first brake that held them (`dispatch-hold-ledger.mjs`). It observes every `NIGHTSHIFT_GATEWAY_CAPACITY_PROBE_INTERVAL_MS`. Only time with a card ready to start in an active, dispatching project is counted.
 
 - `/api/health` → `dispatchHolds { since, waitingMs, byReason, current }`, since the service started.
-- Every 15 minutes with waiting time, the journal gets one line `{"event":"dispatch.holds", from, to, waitingMs, byReason, running, targetMaxActive, maxWarming}`. To read a night: `journalctl -u nightshift-workboard --since … --grep dispatch.holds -o cat`.
+- Every 15 minutes with waiting time, the journal gets one line `{"event":"dispatch.holds", from, to, waitingMs, byReason, running, targetMaxActive, pacing}`. To read a night: `journalctl -u nightshift-workboard --since … --grep dispatch.holds -o cat`.
 
 | Reason | Brake |
 | --- | --- |
@@ -102,7 +103,10 @@ Each brake decides on its own, so the service keeps a ledger of the time cards s
 | `gateway-latency-red`, `gateway-probe-error`, `gateway-latency-yellow` | Gateway latency probe |
 | `red-cooldown`, `recovering` | after a red: the cooldown, then waiting for growth to resume |
 | `target-max-active`, `harm-ceiling` | running has reached the guard's target, or the ceiling a cut reply set |
-| `warmup` | warm-up slots above |
+| `feishu-queue`, `feishu-handoff` | foreground entry or handoff |
+| `feishu-unobserved`, `host-unobserved`, `agent-db-unobserved`, `start-history-unavailable` | unavailable or stale safety signals |
+| `stale-probe`, `late-probe`, `gateway-unavailable` | outdated or delayed pressure probe, disconnected or recovering transport |
+| `starts-30s`, `starts-5m`, `start-pacing` | rolling launch limits or pacing |
 | `awaiting-probe` | the start a green probe allowed is spent; the next probe allows another |
 | `starting` | nothing held: starts were allowed |
 
@@ -118,7 +122,7 @@ Night Shift therefore reads the Gateway journal (`journalctl -u $NIGHTSHIFT_GATE
 | --- | --- | --- |
 | red | a run ended with `coordinator wait exceeded` in the window | Target halves, no starts for the red cooldown. If the run was a person's (not `workboard:`), the hold is `NIGHTSHIFT_USER_HARM_COOLDOWN_MS` and cannot end early. |
 | yellow | slow admissions ≥ threshold | No new starts; running cards continue. |
-| unknown | journal unreadable, empty for the unit, or failing | Recorded with a reason; does not block. The other probes still gate. |
+| unknown | journal unreadable, empty for the unit, or failing | Holds production starts until a fresh reading. The target does not halve for missing data. |
 
 A cut reply also sets a ceiling, `dispatchPressure.harmCeiling` in `/api/health`, at 70% of the Night Shift cards running when it happened. Recovery is capped there, including the rule that admits one card beyond those still running, so it cannot jump straight back to the level that caused the harm. The ceiling starts rising when the hold ends: one card per 5 quiet minutes. It lowers again at the next separate cut reply and disappears once it climbs back to `maxActive`. It is held in memory, so a service restart forgets it. On 2026-09-28, without it, recovery at 15:10 returned to the ten cards that had cut a reply at 14:55, and two more replies were cut at 15:22.
 
@@ -241,7 +245,7 @@ When the Gateway is back, Night Shift waits `NIGHTSHIFT_GATEWAY_RESTART_SETTLE_M
 - a run that ended `cancelled`, `failed`, `timed_out` or `error` between 3 minutes before the hold and the Gateway's return (the drain kills runs with "subagent run terminated" just before the broadcast);
 - when the boot id changed, a run the registry still lists as `running` with no activity since the return: a run cannot outlive the process that ran it (2026-09-30 08:26).
 
-Such a card is blocked if it still shows running, then retried. It records `stage.gateway-restart.resumed`, not `stage.attempt.failed`, so it does not spend the card's retries however many restarts there are. A paid card resumes only when its ledger holds nothing `reserved`, or `executing` without an external task id; an already submitted task is only read back. Otherwise it records `gateway_restart` and goes to a person, because it may have been charged. After the pickup, normal scheduling resumes with the usual warm-up slots.
+Such a card is blocked if it still shows running, then retried. It records `stage.gateway-restart.resumed`, not `stage.attempt.failed`, so it does not spend the card's retries however many restarts there are. A paid card resumes only when its ledger holds nothing `reserved`, or `executing` without an external task id; an already submitted task is only read back. Otherwise it records `gateway_restart` and goes to a person, because it may have been charged. After the pickup, normal scheduling resumes with fresh probes and launch pacing.
 
 `/api/health` shows the whole state as `gatewayRestart`; `/api/overview` shows `gatewayRestart.status` (`up`, `holding`, `resuming`) for the board, plus what the last pickup did. A shutdown broadcast whose process never went away releases the hold after 5 minutes.
 

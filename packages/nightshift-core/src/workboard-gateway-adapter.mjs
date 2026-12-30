@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { workboardSessionKeyForCard, workboardStartOrder } from "./agent-model.mjs";
 import { nativeActionKey } from "./orchestrator.mjs";
-import { PersistentGatewayRpcClient } from "./persistent-gateway-rpc-client.mjs";
+import { PersistentGatewayRpcClient, RPC_DEFERRED } from "./persistent-gateway-rpc-client.mjs";
 
 export class WorkboardGatewayAdapter {
   constructor({
     board = "nightshift",
+    dispatchAdmission = null,
     command = process.env.NIGHTSHIFT_OPENCLAW_COMMAND ?? "openclaw",
     configPath = process.env.OPENCLAW_CONFIG_PATH,
     entry = process.env.NIGHTSHIFT_OPENCLAW_ENTRY,
@@ -40,6 +41,7 @@ export class WorkboardGatewayAdapter {
     startIntervalMs = process.env.NIGHTSHIFT_DISPATCH_START_INTERVAL_MS ?? 15_000,
   } = {}) {
     this.board = board;
+    this.dispatchAdmission = dispatchAdmission;
     this.command = command;
     this.configPath = configPath;
     this.entry = entry;
@@ -254,32 +256,60 @@ export class WorkboardGatewayAdapter {
       throw new Error("Night Shift dispatch requires an explicit non-empty card scope");
     }
     if (!Number.isSafeInteger(maxStarts) || maxStarts < 1) throw new Error("maxStarts must be a positive integer");
-    const budget = this.reserveStartBudget(Math.min(maxStarts, scopedCardIds.length));
-    if (budget.starts === 0) {
-      return { deferred: true, retryAfterMs: budget.retryAfterMs, started: [], startFailures: [] };
-    }
+    const admission = this.dispatchAdmission;
+    const check = (n) => admission ? admission.check(n) : n;
     let pinFailures = [];
+    const defer = (retryAfterMs = null) => ({ deferred: true, retryAfterMs, started: [], startFailures: pinFailures });
+    const permitted = check(Math.min(maxStarts, scopedCardIds.length));
+    if (!permitted) return defer();
+    const budget = this.reserveStartBudget(permitted);
+    if (budget.starts === 0) return defer(budget.retryAfterMs);
     if (model) {
       ({ cardIds: scopedCardIds, failures: pinFailures } = await this.pinSessionModel({
         cardIds: scopedCardIds, cards, model, starts: budget.starts,
       }));
       if (scopedCardIds.length === 0) {
+        if (!pinFailures.length) return defer();
         return { deferred: false, retryAfterMs: null, started: [], startFailures: pinFailures };
       }
     }
     // One scoped native dispatch lets Workboard own dependency, claim, Attempt,
     // Session and same-owner concurrency decisions. It also avoids one Gateway
     // round trip and one serialized sleep per card.
-    const result = await this.call("workboard.cards.dispatchWithOptions", {
+    const params = {
       boardId: this.board,
       cardIds: scopedCardIds,
-      maxStarts: budget.starts,
+      maxStarts: check(Math.min(budget.starts, scopedCardIds.length)),
+    };
+    if (!params.maxStarts) return defer();
+    let reservation, result;
+    const beforeSend = admission && (() => {
+      reservation = admission.reserve(params.maxStarts);
+      if (!reservation) return false;
+      params.maxStarts = reservation.starts;
+      return true;
     });
-    const allowed = new Set(scopedCardIds);
-    for (const entry of result.started ?? []) {
-      if (!allowed.has(entry.cardId) || !entry.sessionKey || !entry.runId) {
-        throw new Error("Native scoped dispatch returned a card outside the requested scope or missing Session evidence");
+    try {
+      result = await this.call("workboard.cards.dispatchWithOptions", params, beforeSend);
+      if (result === RPC_DEFERRED) return defer();
+      const allowed = new Set(scopedCardIds);
+      if (admission && (!Array.isArray(result.started) || result.started.length > params.maxStarts)) {
+        throw new Error("Invalid native dispatch start count");
       }
+      for (const entry of result.started ?? []) {
+        if (!allowed.delete(entry.cardId) || !entry.sessionKey || !entry.runId) {
+          throw new Error("Native scoped dispatch returned a card outside the requested scope or missing Session evidence");
+        }
+      }
+      reservation?.settle(result.started.length);
+    } catch (error) {
+      // A timeout or invalid receipt is not evidence that nothing started.
+      // Retain the full charge and reconcile these cards before trying again.
+      if (reservation) {
+        reservation.settle(null);
+        this.requestRecovery("changed", { cardIds: scopedCardIds });
+      }
+      throw error;
     }
     return {
       ...result,
@@ -314,7 +344,9 @@ export class WorkboardGatewayAdapter {
         continue;
       }
       try {
-        await this.call("sessions.patch", { key, model });
+        const result = await this.call("sessions.patch", { key, model },
+          this.dispatchAdmission && (() => this.dispatchAdmission.check(1) > 0));
+        if (result === RPC_DEFERRED) break;
         this.pinnedSessionModels.set(key, model);
         pinned.push(card.id);
       } catch (error) {
@@ -426,12 +458,12 @@ export class WorkboardGatewayAdapter {
     await client.ensureConnected();
   }
 
-  async call(method, params) {
+  async call(method, params, beforeSend) {
     // A failed mutation can leave the local card cache stale, so both transports
     // mark the next read for recovery. Marking only the persistent client left
     // the CLI transport silently inconsistent.
     try {
-      return await this.invoke(method, params);
+      return await this.invoke(method, params, beforeSend);
     } catch (error) {
       if (MUTATION_METHOD.test(method)) {
         const target = params?.id ?? params?.cardId;
@@ -441,16 +473,17 @@ export class WorkboardGatewayAdapter {
     }
   }
 
-  async invoke(method, params) {
+  async invoke(method, params, beforeSend) {
     if (!this.gatewayUrl) throw new Error("NIGHTSHIFT_GATEWAY_URL is required");
     if (!this.configPath) throw new Error("OPENCLAW_CONFIG_PATH is required");
     if (!this.runner) {
       const client = await this.ensureRpcClient();
-      return await client.request(method, params);
+      return await client.request(method, params, beforeSend);
     }
     const config = JSON.parse(await readFile(this.configPath, "utf8"));
     const token = config.gateway?.auth?.token;
     if (!token) throw new Error("Gateway auth token is missing from the configured file");
+    if (beforeSend && !beforeSend()) return RPC_DEFERRED;
     const args = [
       ...(this.entry ? [this.entry] : []),
       "gateway",

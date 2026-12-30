@@ -112,3 +112,25 @@ test("stays off away from the Gateway host or when disabled", async () => {
   }
   assert.equal(calls.length, 0);
 });
+
+test("a pre-restart Feishu turn suppresses fast starts without widening the Agent DB window", async () => {
+  let at = 10_000_000;
+  const calls = [];
+  const readJournal = async args => {
+    calls.push(args);
+    if (args.includes("-n")) return "visible";
+    if (args.includes("--until")) return [
+      '9100.003000 [feishu] feishu[default]: dispatching to agent (session=A)',
+      "9101.000000 " + PERSON_A,
+    ].join("\n");
+    if (at > 10_000_000) return '10002.000000 [feishu] [firsttext-e2e.1] {"sessionKey":"A","dispatcherAtMs":9100002}';
+    return "";
+  };
+  const probe = createAgentDbPressureProbe({ ...LOCAL, readJournal, now: () => at, trackForeground: true });
+  const result = await probe();
+  assert.equal(result.foregroundBusy, true);
+  assert.equal(result.level, "green");
+  at += 16_000;
+  assert.equal((await probe()).foregroundBusy, false);
+  assert.equal(calls.filter(args => args.includes("--until")).length, 1);
+});

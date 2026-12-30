@@ -1,0 +1,301 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DispatchAdmission } from "./dispatch-admission.mjs";
+import { DispatchPressureGuard } from "./dispatch-pressure-guard.mjs";
+import { WorkboardGatewayAdapter } from "../../../packages/nightshift-core/src/workboard-gateway-adapter.mjs";
+import { PersistentGatewayRpcClient } from "../../../packages/nightshift-core/src/persistent-gateway-rpc-client.mjs";
+
+function fixture(history = []) {
+  const f = { time: 1_000_000, running: 12, ready: true, foreground: null };
+  const now = () => f.time;
+  const guard = new DispatchPressureGuard({
+    now,
+    initialMaxActive: 36,
+    maxActive: 36,
+    greenLatencyMs: 1000,
+    redLatencyMs: 3000,
+    maxStartCredits: 3,
+    userHarmCooldownMs: 300_000,
+  });
+  const admission = new DispatchAdmission({
+    guard,
+    now,
+    running: () => f.running,
+    ready: () => f.ready,
+    foreground: { read: () => f.foreground, recentStarts: () => history },
+  });
+  function probe({ ms = 10, db = {}, host = {}, error = null } = {}) {
+    const at = new Date(now()).toISOString();
+    const pressure = guard.recordProbe({
+      running: f.running,
+      error,
+      latencyMs: ms,
+      agentDbPressure: { at, level: "green", foregroundBusy: false, slowAdmissions: 0, ...db },
+      hostPressure: { at, enabled: true, availableMiB: 24000, admissionReserveMiB: 12500, totalMiB: 64000, ...host },
+    });
+    admission.observe(pressure);
+    return pressure;
+  }
+  function advance(seconds, options) {
+    for (let i = 0; i < seconds; i += 5) {
+      f.time += 5000;
+      probe(options);
+    }
+  }
+  const sent = [];
+  const rpc = new PersistentGatewayRpcClient({ entry: "test", gatewayUrl: "ws://localhost", token: "fixture" });
+  rpc.ensureConnected = async () => {
+    f.atConnect?.();
+    return {
+      request: async (method, params) => {
+        sent.push({ method, params });
+        if (f.reply) return f.reply(params);
+        return {
+          started: params.cardIds.slice(0, params.maxStarts).map((cardId) => ({ cardId, runId: "r", sessionKey: "k" })),
+        };
+      },
+    };
+  };
+  const adapter = new WorkboardGatewayAdapter({
+    dispatchAdmission: admission,
+    now,
+    gatewayUrl: "ws://localhost",
+    configPath: "fixture",
+  });
+  adapter.rpcClient = rpc;
+  const launch = (count = 3) => adapter.dispatch(count, { cardIds: ["a", "b", "c"] });
+  probe();
+  return Object.assign(f, { guard, admission, advance, probe, sent, adapter, launch });
+}
+
+test("real adapter issues nine starts in 90s when all tasks stay running, capped at 24 in a rolling five minutes even if short", async () => {
+  const f = fixture();
+  f.advance(75);
+  const starts = [];
+  for (let i = 0; i < 40; i++) {
+    const budget = f.admission.beginPass();
+    assert.ok(budget.availableStarts <= 2);
+    const n = (await f.launch()).started.length;
+    for (let k = 0; k < n; k++) starts.push(f.time);
+    if (i < 6) f.running += n;
+    else f.running = 12;
+    if (i === 5) assert.equal(starts.length, 9);
+    assert.ok(starts.filter((t) => f.time - t < 30_000).length <= 4);
+    assert.ok(starts.filter((t) => f.time - t < 300_000).length <= 24);
+    f.admission.endPass();
+    f.advance(15);
+  }
+  assert.equal(starts.length, 48);
+  assert.equal(f.admission.snapshot().acceleratedStarts, 48);
+});
+
+test("across projects only confirmed launches spend credits and a lost reply spends the full reservation", async () => {
+  const f = fixture();
+  f.advance(75);
+  assert.equal(f.admission.beginPass().availableStarts, 2);
+  f.reply = () => ({ started: [{ cardId: "a", runId: "r", sessionKey: "s" }] });
+  await f.launch();
+  assert.equal(f.admission.check(3), 1);
+  f.reply = () => {
+    throw Error("socket closed after commit");
+  };
+  await assert.rejects(f.launch(), /closed/);
+  assert.equal(f.adapter.needsFullSnapshot, true);
+  assert.equal(f.admission.check(3), 0);
+  assert.equal(f.admission.snapshot().unconfirmed, 1);
+  assert.equal(f.admission.snapshot().last30s, 2);
+  assert.equal(f.sent.length, 2);
+});
+
+test("red, yellow, stale signals, delayed heartbeat, foreground queue or restart between selection and transport prevent the send", async () => {
+  for (const change of [
+    (f) => f.probe({ ms: 3100 }),
+    (f) => f.probe({ ms: 1001 }),
+    (f) => f.probe({ host: { blocked: true } }),
+    (f) => f.probe({ db: { level: "yellow" } }),
+    (f) => f.probe({ db: { level: "red" } }),
+    (f) => f.probe({ db: { level: "unknown" } }),
+    (f) => f.probe({ db: { at: new Date(f.time - 20_001).toISOString() } }),
+    (f) => (f.time += 10_001),
+    (f) => {
+      f.admission.beginProbe();
+      f.time += 1000;
+    },
+    (f) => (f.foreground = "feishu-queue"),
+    (f) => (f.foreground = "feishu-unobserved"),
+    (f) => (f.ready = false),
+    (f) => (f.running = 36),
+    (f) => f.admission.invalidate("gateway-restart"),
+  ]) {
+    const f = fixture();
+    f.advance(75);
+    assert.equal(f.admission.beginPass().availableStarts, 2);
+    f.atConnect = () => change(f);
+    const result = await f.launch();
+    assert.equal(result.deferred, true, String(change));
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.admission.snapshot().last30s, 0);
+  }
+});
+
+test("narrow on the wire if occupancy rises, without enlarging this pass after another green", async () => {
+  const f = fixture();
+  f.advance(75);
+  f.admission.beginPass();
+  f.atConnect = () => {
+    f.running = 35;
+  };
+  await f.launch();
+  assert.equal(f.sent[0].params.maxStarts, 1);
+  assert.equal(f.admission.check(2), 0);
+  f.advance(15);
+  assert.equal(f.admission.check(2), 0);
+});
+
+test("an ordinary recovery can start one, a hurt user gets the full five minutes", () => {
+  const f = fixture();
+  f.advance(75);
+  f.probe({ ms: 3100 });
+  f.advance(15);
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.advance(5);
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+  f.probe({ db: { level: "red", userHarm: true, interactiveRunIds: ["fixture"] } });
+  f.running = 0;
+  f.advance(295);
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.advance(5);
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+  assert.equal(f.admission.snapshot().mode, "normal");
+});
+
+test("slow admissions, active foreground replies, low reserves and high green latency disable acceleration", () => {
+  for (const risk of [
+    { db: { slowAdmissions: 1 } },
+    { db: { foregroundBusy: true } },
+    { host: { availableMiB: 13000 } },
+    { ms: 650 },
+  ]) {
+    const f = fixture();
+    f.advance(75);
+    f.probe(risk);
+    assert.equal(f.admission.beginPass().availableStarts, 1);
+    assert.equal(f.admission.snapshot().mode, "normal");
+    f.advance(60, risk);
+    assert.equal(f.admission.snapshot().mode, "normal");
+    f.advance(55);
+    assert.equal(f.admission.snapshot().mode, "normal");
+    f.advance(15);
+    assert.equal(f.admission.snapshot().mode, "fast");
+    f.time += 30_000;
+    f.probe();
+    assert.equal(f.admission.beginPass().availableStarts, 1);
+  }
+});
+
+test("rolling limits survive restart and missing launch history fails closed", () => {
+  const f = fixture(Array(24).fill(999_000));
+  f.advance(295);
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.advance(5);
+  assert.equal(f.admission.beginPass().availableStarts, 2);
+  assert.equal(fixture(Array(4).fill(990_000)).admission.beginPass().availableStarts, 0);
+  assert.equal(fixture(null).admission.beginPass().availableStarts, 0);
+});
+
+test("a synchronous ingress read cannot take a previously green probe past expiry", async () => {
+  const f = fixture();
+  f.advance(75);
+  f.admission.beginPass();
+  f.atConnect = () => {
+    f.admission.foreground.read = () => {
+      f.time += 10001;
+      return null;
+    };
+  };
+  assert.equal((await f.launch()).deferred, true);
+  assert.equal(f.sent.length, 0);
+});
+
+test("a high idle baseline cannot let a slow heartbeat bypass the configured green limit", () => {
+  const f = fixture();
+  f.running = 0;
+  f.advance(80, { ms: 970 });
+  const pressure = f.probe({ ms: 1010 });
+  assert.equal(pressure.lastProbe.level, "green"); // adaptive idle baseline
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+});
+
+test("a new Feishu arrival while patching a session prevents the next pin and the dispatch", async () => {
+  const f = fixture();
+  f.advance(75);
+  f.admission.beginPass();
+  f.adapter.assertSessionScopedModelSelection = async () => {};
+  f.reply = () => {
+    f.foreground = "feishu-queue";
+    return {};
+  };
+  const cards = [{ id: "a" }, { id: "b" }];
+  const result = await f.adapter.dispatch(2, { cardIds: ["a", "b"], cards, model: "provider/test" });
+  assert.equal(result.deferred, true);
+  assert.deepEqual(
+    f.sent.map((c) => c.method),
+    ["sessions.patch"],
+  );
+  assert.equal(f.admission.snapshot().started, 0);
+});
+
+test("a partial reply during a red probe cannot refund capacity or resume the old pass", async () => {
+  const f = fixture();
+  f.advance(75);
+  f.admission.beginPass();
+  f.reply = () => {
+    f.probe({ ms: 3200 });
+    return { started: [{ cardId: "a", runId: "r", sessionKey: "s" }] };
+  };
+  assert.equal((await f.launch()).started.length, 1);
+  f.advance(25);
+  assert.equal(f.admission.check(2), 0);
+  assert.equal(f.admission.snapshot().last30s, 1);
+  f.admission.endPass();
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+});
+
+test("a malformed receipt spends the reservation even if no card can be verified", async () => {
+  const f = fixture();
+  f.advance(75);
+  f.admission.beginPass();
+  f.reply = () => ({
+    started: [
+      { cardId: "a", runId: "r", sessionKey: "s" },
+      { cardId: "a", runId: "r", sessionKey: "s" },
+    ],
+  });
+  await assert.rejects(f.launch(), /outside the requested scope/);
+  assert.equal(f.admission.snapshot().unconfirmed, 2);
+  assert.equal(f.admission.check(3), 0);
+  assert.equal(f.adapter.needsFullSnapshot, true);
+});
+
+test("a downgrade cannot admit a second project later in the same pass", async () => {
+  const f = fixture();
+  f.advance(75);
+  f.admission.beginPass();
+  await f.launch(1);
+  f.advance(20, { db: { foregroundBusy: true } });
+  assert.equal(f.admission.check(1), 0);
+  f.admission.endPass();
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+});
+
+test("probe jitter must not throw away part of a full pacing interval", async () => {
+  const f = fixture();
+  f.admission.beginPass();
+  await f.launch(1);
+  f.admission.endPass();
+  for (const elapsed of [4_910, 5_120, 4_970]) {
+    f.time += elapsed;
+    f.probe();
+  }
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+});

@@ -81,3 +81,15 @@ test("reports the Gateway going away and which Gateway process it came back as",
   await client.close();
   assert.deepEqual(events, [], "closing our own connection is not the Gateway going away");
 });
+
+test("a dispatch waiting for connection readiness must recheck admission at send time", async () => {
+  const client = new PersistentGatewayRpcClient({entry: "/test", gatewayUrl: "ws://localhost", token: "test"});
+  let allowed = true, checked = false, sent = false;
+  client.ensureConnected = async () => {
+    allowed = false;
+    return { request() { sent = true; } };
+  };
+  await client.request("workboard.cards.dispatchWithOptions", {}, () => { checked = true; return allowed; });
+  assert.equal(checked, true);
+  assert.equal(sent, false);
+});
