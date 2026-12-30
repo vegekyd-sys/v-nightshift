@@ -7,7 +7,7 @@
 // engine and guard of origin/main (copied beside this file, untracked), and
 // with this branch, where green probes save up to three starts for the next
 // pass. Both run the real NightShiftStore, NightShiftRuntime, runSchedulerPass,
-// DispatchPressureGuard and warm-up admission on a simulated clock and a
+// DispatchPressureGuard and launch pacing on a simulated clock and a
 // simulated board that starts and finishes cards. Project limits, the queue
 // and NIGHTSHIFT_IDLE_PROJECT_CONCURRENCY (8, as on V) are the same in both.
 // Nothing here calls a Gateway or a model: what it proves is the dispatch
@@ -40,6 +40,7 @@
 // and the plan lists those files as support.
 
 import assert from "node:assert/strict";
+import { DispatchAdmission } from "../../apps/nightshift-dashboard/server/dispatch-admission.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -52,7 +53,7 @@ const HOURS = Number(process.env.NS_SIM_HOURS ?? 6);
 const STEP_MS = 5_000;           // probe interval on V
 const PASS_MS = 20_000;          // a pass about every 20 s on V (15 s floor + the pass)
 const MAX_ACTIVE = 36;           // NIGHTSHIFT_MAX_WORKBOARD_ACTIVE on V
-const WARMUP = { windowMs: 90_000, maxWarming: 6 }; // V's drop-in
+
 const scratch = process.env.VLAB_CANDIDATE_DATA ?? fs.mkdtempSync(path.join(os.tmpdir(), "ns-capacity-"));
 
 // The engine's yaml dependency: from the candidate runtime on VLab, else the repo.
@@ -193,13 +194,13 @@ class SimBoard {
 }
 
 // ---- one replay ----
-async function replay({ arm, engine, guardModule, warmupModule, profile, startCredits }) {
+async function replay({ arm, engine, guardModule, countModule, profile, startCredits }) {
   const { NightShiftStore } = await import(pathToFileURL(path.join(engine, "store.mjs")));
   const { NightShiftRuntime } = await import(pathToFileURL(path.join(engine, "runtime.mjs")));
   const { runSchedulerPass } = await import(pathToFileURL(path.join(engine, "scheduler-pass.mjs")));
   const { gatewayIdempotencyLabel } = await import(pathToFileURL(path.join(engine, "workboard-gateway-adapter.mjs")));
   const { DispatchPressureGuard } = await import(pathToFileURL(guardModule));
-  const { activeCardCount, warmupAdmission } = await import(pathToFileURL(warmupModule));
+  const { activeCardCount } = await import(pathToFileURL(countModule));
 
   simNow = RealDate.parse("2026-12-03T03:00:00Z");
   const started = simNow;
@@ -222,6 +223,10 @@ async function replay({ arm, engine, guardModule, warmupModule, profile, startCr
   }
   const guard = new DispatchPressureGuard({ initialMaxActive: 6, maxActive: MAX_ACTIVE, greenLatencyMs: 1_000, redLatencyMs: 3_000,
     maxStartCredits: startCredits, now: () => simNow });
+  const admission = new DispatchAdmission({
+    guard, now: () => simNow, running: () => activeCardCount(board.cards, simNow), ready: () => true,
+    foreground: { read: () => null, recentStarts: () => [] },
+  });
   const latencyAt = (t) => {
     if (profile === "green") return 80;
     const phase = (t - started) % (12 * 60_000);
@@ -240,13 +245,16 @@ async function replay({ arm, engine, guardModule, warmupModule, profile, startCr
     simNow += STEP_MS;
     board.finish();
     const running = activeCardCount(board.cards, simNow);
+    const at = new Date(simNow).toISOString();
     const pressure = guard.recordProbe({ latencyMs: latencyAt(simNow), running,
-      workerPool: { capacity: 72, active: 0, queued: 0, workerCapacity: 24, workersBusy: 0 } });
+      hostPressure: { enabled: true, at, totalMiB: 64000, availableMiB: 30000, admissionReserveMiB: 12500 },
+      agentDbPressure: { level: "green", foregroundBusy: false, slowAdmissions: 0, at } });
+    admission.observe(pressure);
     if (simNow >= nextPass) {
       nextPass = simNow + PASS_MS;
       const snapshot = guard.snapshot(activeCardCount(board.cards, simNow));
-      const warmup = warmupAdmission(board.cards, { now: simNow, ...WARMUP });
-      const dispatchMaxStarts = Math.min(MAX_ACTIVE, snapshot.availableStarts, warmup.available);
+      const dispatchMaxStarts = admission.beginPass().availableStarts;
+      const reservation = admission.reserve(dispatchMaxStarts);
       const result = await runSchedulerPass({
         dispatchMaxStarts,
         dispatchEnabled: snapshot.dispatchAllowed && dispatchMaxStarts > 0,
@@ -257,7 +265,9 @@ async function replay({ arm, engine, guardModule, warmupModule, profile, startCr
         refreshCards: async ({ cardIds } = {}) => board.listCards({ cardIds }),
         syncContentItemsManifest: async () => {},
       });
-      guard.consumeStarts(result.dispatched);
+      assert(result.dispatched <= (reservation?.starts ?? 0));
+      reservation?.settle(result.dispatched);
+      admission.endPass();
       const before = activeCardCount(board.cards, simNow) - result.dispatched;
       if (result.dispatched > 0 && before + result.dispatched > snapshot.targetMaxActive) {
         overTarget.push({ at: new RealDate(simNow).toISOString(), before, started: result.dispatched, target: snapshot.targetMaxActive });
@@ -319,13 +329,13 @@ async function replay({ arm, engine, guardModule, warmupModule, profile, startCr
 const arms = [
   { arm: "baseline", engine: path.join(baselineRoot, "packages/nightshift-core/src"),
     guardModule: path.join(baselineRoot, "apps/nightshift-dashboard/server/dispatch-pressure-guard.mjs"),
-    warmupModule: path.join(baselineRoot, "apps/nightshift-dashboard/server/active-card-count.mjs"), startCredits: 1 },
+    countModule: path.join(baselineRoot, "apps/nightshift-dashboard/server/active-card-count.mjs"), startCredits: 1 },
   { arm: "candidate", engine: path.join(repo, "packages/nightshift-core/src"),
     guardModule: path.join(repo, "apps/nightshift-dashboard/server/dispatch-pressure-guard.mjs"),
-    warmupModule: path.join(repo, "apps/nightshift-dashboard/server/active-card-count.mjs"), startCredits: 3 },
+    countModule: path.join(repo, "apps/nightshift-dashboard/server/active-card-count.mjs"), startCredits: 3 },
   ...(process.env.NS_SIM_EXTRA_ENGINE ? [{ arm: "extra", engine: path.resolve(process.env.NS_SIM_EXTRA_ENGINE),
     guardModule: path.join(repo, "apps/nightshift-dashboard/server/dispatch-pressure-guard.mjs"),
-    warmupModule: path.join(repo, "apps/nightshift-dashboard/server/active-card-count.mjs"), startCredits: 3 }] : []),
+    countModule: path.join(repo, "apps/nightshift-dashboard/server/active-card-count.mjs"), startCredits: 3 }] : []),
 ];
 const results = [];
 for (const profile of ["green", "v-like"]) for (const arm of arms) {

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DispatchHoldLedger, dispatchHoldReason } from "./dispatch-hold-ledger.mjs";
 import { DispatchPressureGuard } from "./dispatch-pressure-guard.mjs";
-import { warmupAdmission } from "./active-card-count.mjs";
 
 function guardAt(now) {
   return new DispatchPressureGuard({ initialMaxActive: 12, maxActive: 36, now: () => now });
@@ -14,10 +13,10 @@ test("nothing waiting is not a hold", () => {
 
 test("each brake is named, in the order it gates a start", () => {
   const now = 100_000;
-  const reason = (probe, { running = 4, warmup = { available: 1 }, ...rest } = {}) => {
+  const reason = (probe, { running = 4, ...rest } = {}) => {
     const guard = guardAt(now);
     if (probe) guard.recordProbe({ running, ...probe });
-    return dispatchHoldReason({ waiting: true, pressure: guard.snapshot(running), warmup, ...rest });
+    return dispatchHoldReason({ waiting: true, pressure: guard.snapshot(running), ...rest });
   };
   assert.equal(reason(null), "no-probe");
   assert.equal(reason({ latencyMs: 50 }, { gatewayStatus: "holding" }), "gateway-restart");
@@ -31,7 +30,7 @@ test("each brake is named, in the order it gates a start", () => {
   assert.equal(reason({ latencyMs: 50, agentDbPressure: { level: "yellow" } }), "agent-db-slow-admission");
   assert.equal(reason({ latencyMs: 600 }), "gateway-latency-yellow");
   assert.equal(reason({ latencyMs: 50 }, { running: 12 }), "target-max-active");
-  assert.equal(reason({ latencyMs: 50 }, { warmup: { available: 0 } }), "warmup");
+  assert.equal(reason({ latencyMs: 50 }, { pacing: { reason: "feishu-queue" } }), "feishu-queue");
   assert.equal(reason({ latencyMs: 50 }), "starting");
 });
 
@@ -54,14 +53,14 @@ test("time goes to the brake that held, only while a card was waiting", () => {
   ledger.observe("host-memory-headroom");
   now += 20_000; ledger.observe("host-memory-headroom");
   now += 10_000; ledger.observe(null);
-  now += 25_000; ledger.observe("warmup");
+  now += 25_000; ledger.observe("feishu-queue");
   now += 5_000; ledger.observe("starting", { running: 9 });
-  assert.deepEqual(ledger.snapshot().byReason, { "host-memory-headroom": 30_000, warmup: 5_000 });
+  assert.deepEqual(ledger.snapshot().byReason, { "host-memory-headroom": 30_000, "feishu-queue": 5_000 });
   assert.equal(ledger.snapshot().waitingMs, 35_000);
   assert.equal(lines.length, 1, "one summary line per window");
   assert.equal(lines[0].event, "dispatch.holds");
   assert.equal(lines[0].running, 9);
-  assert.deepEqual(lines[0].byReason, { "host-memory-headroom": 30_000, warmup: 5_000 });
+  assert.deepEqual(lines[0].byReason, { "host-memory-headroom": 30_000, "feishu-queue": 5_000 });
   now += 30_000; ledger.observe("starting");
   assert.deepEqual(ledger.snapshot().current, { reason: "starting", since: new Date(60_000).toISOString() });
   assert.equal(ledger.snapshot().byReason.starting, 30_000);
@@ -76,13 +75,4 @@ test("an observation gap counts at most the cap, and a quiet window logs nothing
   assert.equal(ledger.snapshot().byReason["red-cooldown"], 10_000);
   now += 120_000; ledger.observe(null);
   assert.equal(lines.length, 1, "the second window had nothing waiting");
-});
-
-test("the warm-up gate is reported once the other brakes pass", () => {
-  const now = Date.parse("2026-10-21T10:00:00Z");
-  const warming = [1, 2, 3].map((index) => ({ status: "running", execution: { startedAt: now - index * 10_000 } }));
-  const warmup = warmupAdmission(warming, { now, windowMs: 90_000, maxWarming: 3 });
-  const guard = guardAt(now);
-  guard.recordProbe({ latencyMs: 50, running: 3 });
-  assert.equal(dispatchHoldReason({ waiting: true, pressure: guard.snapshot(3), warmup }), "warmup");
 });

@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+export const RPC_DEFERRED = Symbol("RPC deferred before send");
+
 export class PersistentGatewayRpcClient {
   constructor({
     entry,
@@ -46,8 +48,11 @@ export class PersistentGatewayRpcClient {
     }
   }
 
-  async request(method, params) {
+  async request(method, params, beforeSend) {
     const client = await this.ensureConnected();
+    // Connection readiness may have taken longer than a pressure sample lasts.
+    // No await between this synchronous decision and the actual mutation.
+    if (beforeSend && !beforeSend()) return RPC_DEFERRED;
     try {
       return await client.request(method, params, { timeoutMs: this.requestTimeoutMs });
     } catch (error) {
@@ -56,6 +61,7 @@ export class PersistentGatewayRpcClient {
       if (!isDisconnectedError(error) || !READ_ONLY_METHODS.has(method)) throw error;
       this.connected = false;
       const reconnected = await this.ensureConnected();
+      if (beforeSend && !beforeSend()) return RPC_DEFERRED;
       return reconnected.request(method, params, { timeoutMs: this.requestTimeoutMs });
     }
   }

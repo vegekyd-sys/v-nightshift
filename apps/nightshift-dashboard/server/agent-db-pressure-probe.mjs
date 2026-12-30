@@ -1,3 +1,4 @@
+import { createReplyTracker } from "./feishu-pressure.mjs";
 import { execFile } from "node:child_process";
 
 // Every Agent run writes its transcript through one process-global lease on the
@@ -18,6 +19,7 @@ const LEASE_TIMEOUT = "coordinator wait exceeded";
 const SLOW_ADMISSION = "slow direct Agent DB process writer admission";
 // Agents quote the timeout text in their own card notes. Only the Gateway's
 // run-end line, which carries the runId, counts as a timeout.
+const FOREGROUND_GREP = "dispatching to agent|firsttext-e2e[.]1|queued behind active work";
 const JOURNAL_GREP = `${RUN_END}.*${LEASE_TIMEOUT}|${SLOW_ADMISSION}`;
 
 export function classifyAgentDbLines(lines) {
@@ -60,6 +62,7 @@ export function createAgentDbPressureProbe({
   windowSeconds = 120,
   minIntervalMs = 15_000,
   unitCheckIntervalMs = 600_000,
+  trackForeground = false,
 } = {}) {
   let local = false;
   try { local = ["localhost", "127.0.0.1", "[::1]"].includes(new URL(gatewayUrl).hostname); } catch {}
@@ -70,6 +73,9 @@ export function createAgentDbPressureProbe({
     blocked: false,
     reason: enabled ? "Agent DB pressure is only readable on the Gateway host" : "Agent DB pressure probe disabled",
   };
+  const repliesInFlight = createReplyTracker();
+  let lastReadAt = null;
+  let unobservedUntil = 0;
   let cached = null;
   let unitCheckedAt = 0;
   let unitVisible = false;
@@ -90,8 +96,26 @@ export function createAgentDbPressureProbe({
           reason: `No journal entries readable for ${unit}; Agent DB pressure is not being observed` };
         return cached;
       }
-      const output = await readJournal(["-q", "-u", unit, "--since", `-${windowSeconds}s`, "--no-pager", "-o", "cat", "--grep", JOURNAL_GREP]);
-      const counts = classifyAgentDbLines(output.split("\n").filter(Boolean));
+      // A restart or an idle board can leave a gap in the 120 s lease
+      // probe. Backfill only the missing Feishu interval, at most two hours.
+      // A failed backfill disables acceleration without retrying a long read.
+      const gap = lastReadAt === null ? 7200 : Math.min(7200, Math.ceil((at - lastReadAt) / 1000) + 1);
+      if (trackForeground && gap > windowSeconds && at >= unobservedUntil) {
+        try {
+          const history = await readJournal(["-q", "-u", unit, "--since", `-${gap}s`, "--until",
+            `@${Math.floor(at / 1000) - windowSeconds + 2}`, "--no-pager", "-o", "short-unix", "--grep", FOREGROUND_GREP]);
+          repliesInFlight(history.split("\n"), at);
+        } catch {
+          unobservedUntil = at + 7_200_000;
+        }
+      }
+      const grep = trackForeground ? `${JOURNAL_GREP}|${FOREGROUND_GREP}` : JOURNAL_GREP;
+      const since = trackForeground ? `@${Math.floor(at / 1000) - windowSeconds}` : `-${windowSeconds}s`;
+      const output = await readJournal(["-q", "-u", unit, "--since", since, "--no-pager", "-o", "short-unix", "--grep", grep]);
+      const lines = output.split("\n").filter(Boolean);
+      const counts = classifyAgentDbLines(lines);
+      lastReadAt = at;
+      const foregroundBusy = trackForeground ? repliesInFlight(lines, at) || at < unobservedUntil : null;
       const level = agentDbPressureLevel(counts, { slowAdmissionYellow });
       cached = {
         enabled: true,
@@ -103,13 +127,13 @@ export function createAgentDbPressureProbe({
           ? `${counts.coordinatorTimeouts} Agent DB lease timeout(s) in ${windowSeconds}s` +
             (counts.interactiveTimeouts ? `, ${counts.interactiveTimeouts} in a person's conversation` : "")
           : level === "yellow" ? `${counts.slowAdmissions} slow Agent DB writer admissions in ${windowSeconds}s` : null,
-        windowSeconds,
+        windowSeconds, foregroundBusy,
         ...counts,
       };
       return cached;
     } catch (error) {
-      // Observation only: a journal hiccup must not halt the night by itself.
-      // The Gateway latency and host probes still gate dispatch.
+      // Production admission requires a fresh green reading. Do not mistake
+      // an observation failure for user harm or halve the running target.
       cached = { enabled: true, at: new Date(at).toISOString(), level: "unknown", blocked: false,
         reason: `Agent DB pressure probe failed: ${error.message}` };
       return cached;

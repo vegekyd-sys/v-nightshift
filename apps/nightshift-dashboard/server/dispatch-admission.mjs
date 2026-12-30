@@ -1,0 +1,215 @@
+// PressureGuard owns the live concurrency ceiling and every yellow/red hold.
+// This second limit paces actual new launches independently of card lifetime.
+// One serialized pass may span many projects, model pins and socket awaits.
+export class DispatchAdmission {
+  constructor({ guard, foreground, running, ready, now = Date.now, requireSignals = true }) {
+    this.guard = guard;
+    this.foreground = foreground;
+    this.running = running;
+    this.ready = ready;
+    this.now = now;
+    this.requireSignals = requireSignals;
+    this.starts = [];
+    this.restored = !foreground;
+    this.pendingSince = null;
+    this.lastAt = null;
+    this.pass = null;
+    this.balance = 0;
+    this.quietSince = null;
+    this.mode = "hold";
+    this.reason = "no-probe";
+    this.sent = 0;
+    this.started = 0;
+    this.acceleratedStarts = 0;
+    this.unconfirmed = 0;
+    this.rechecksHeld = 0;
+    this.latencies = [];
+    this.probes = 0;
+    this.overOneSecond = 0;
+  }
+
+  beginProbe() {
+    this.pendingSince = this.now();
+  }
+
+  invalidate(reason) {
+    this.balance = 0;
+    this.quietSince = null;
+    this.mode = "hold";
+    this.reason = reason;
+    if (this.pass) this.pass.ceiling = 0;
+  }
+
+  // Called after each normal capacity probe, never by a health request.
+  observe(pressure) {
+    const at = this.now();
+    this.pendingSince = null;
+    const gap = this.lastAt === null ? Infinity : at - this.lastAt;
+    this.lastAt = at;
+    if (Number.isFinite(pressure.lastProbe?.latencyMs)) {
+      this.probes++;
+      if (pressure.lastProbe.latencyMs > 1000) this.overOneSecond++;
+      this.latencies.push(pressure.lastProbe.latencyMs);
+      if (this.latencies.length > 180) this.latencies.shift();
+    }
+    const reason = this.blocker(pressure);
+    if (reason) return this.invalidate(reason);
+    if (!this.restored) {
+      const history = this.foreground.recentStarts();
+      if (!history) return this.invalidate("start-history-unavailable");
+      this.starts = history;
+      this.restored = true;
+    }
+    if (gap < 0 || gap > this.guard.probeMaxAgeMs) this.invalidate("probe-gap");
+    const host = pressure.hostPressure;
+    const db = pressure.agentDbPressure;
+    const quiet =
+      this.foreground &&
+      !this.foreground.recentHandoff?.() &&
+      host?.enabled &&
+      db?.level === "green" &&
+      db.foregroundBusy === false &&
+      db.slowAdmissions === 0 &&
+      host.availableMiB > host.admissionReserveMiB + host.totalMiB * 0.05 &&
+      pressure.lastProbe.latencyMs < 500 &&
+      pressure.harmCeiling === null;
+    if (quiet) this.quietSince ??= at;
+    else this.quietSince = null;
+    const fast = this.quietSince !== null && at - this.quietSince >= 60_000;
+    // One initial start (including the guard's one-start recovery). Do not
+    // backfill credits across a missed poll, a cooldown or an idle board.
+    // Probe completion jitter cancels over a continuous interval. Clamping
+    // each positive jitter to 5 s would often turn a 15 s pace into 20 s.
+    const earned = this.mode === "hold" ? 0 : gap / (fast ? 10_000 : 15_000);
+    this.balance = this.mode === "hold" ? 1 : Math.min(fast ? 2 : 1, this.balance + earned);
+    // A downgrade can only shrink an already-open pass. Do not return a
+    // second seat later just because one normal pacing interval elapsed.
+    if (this.pass && !fast) this.pass.ceiling = Math.min(1, this.pass.ceiling);
+    this.mode = fast ? "fast" : "normal";
+    this.reason = null;
+  }
+
+  blocker(pressure) {
+    const sample = pressure.lastProbe;
+    if (!sample || sample.level !== "green" || pressure.holdUntil || pressure.recoveringPressure) return "pressure";
+    // An elevated idle baseline can raise the guard's adaptive thresholds.
+    // Never accelerate or start above the configured green boundary.
+    if (!(sample.latencyMs <= this.guard.greenLatencyMs)) return "gateway-latency-yellow";
+    // Measure freshness AFTER the last synchronous SQLite lookup too.
+    if (this.requireSignals && !this.foreground) return "feishu-unobserved";
+    const foreground = this.foreground?.read();
+    if (foreground) return foreground;
+    const at = this.now();
+    const age = at - Date.parse(sample.at);
+    if (!(age >= 0 && age <= this.guard.probeMaxAgeMs)) return "stale-probe";
+    if (this.pendingSince !== null && at - this.pendingSince >= this.guard.greenLatencyMs) return "late-probe";
+    if (this.requireSignals) {
+      const db = pressure.agentDbPressure;
+      const host = pressure.hostPressure;
+      if (db?.level !== "green" || !(at >= Date.parse(db.at) && at - Date.parse(db.at) <= 20_000))
+        return "agent-db-unobserved";
+      if (
+        !host?.enabled ||
+        host.blocked ||
+        !(at >= Date.parse(host.at) && at - Date.parse(host.at) <= this.guard.probeMaxAgeMs)
+      )
+        return "host-unobserved";
+    }
+    return null;
+  }
+
+  limits(at) {
+    this.starts = this.starts.filter((t) => at - t < 300_000);
+    const last30s = this.starts.filter((t) => at - t < 30_000).length;
+    const last5m = this.starts.length;
+    const credits = Math.floor(this.balance + 1e-9);
+    const reason =
+      this.reason ?? (last30s >= 4 ? "starts-30s" : last5m >= 24 ? "starts-5m" : credits === 0 ? "start-pacing" : null);
+    return { last30s, last5m, available: reason ? 0 : Math.min(credits, 4 - last30s, 24 - last5m), reason };
+  }
+
+  beginPass() {
+    const n = this.running();
+    const pressure = this.guard.snapshot(n);
+    const ceiling = Math.min(pressure.availableStarts, this.limits(this.now()).available);
+    this.pass = { running: n, ceiling, charged: 0 };
+    return { targetMaxActive: pressure.targetMaxActive, availableStarts: this.check(ceiling) };
+  }
+
+  endPass() {
+    this.pass = null;
+  }
+
+  check(requested) {
+    if (!this.pass || this.pass.charged >= this.pass.ceiling || requested <= 0) return 0;
+    // A dispatch receipt may precede the next board refresh. Never give a
+    // second project the first one's seats just because the cache is old.
+    const running = Math.max(this.pass.running, this.running());
+    this.pass.running = running;
+    const pressure = this.guard.snapshot(running);
+    const reason = !this.ready() ? "gateway-unavailable" : this.blocker(pressure);
+    if (reason) {
+      this.rechecksHeld++;
+      this.invalidate(reason);
+      return 0;
+    }
+    return Math.min(
+      requested,
+      this.pass.ceiling - this.pass.charged,
+      pressure.availableStarts,
+      this.limits(this.now()).available,
+    );
+  }
+
+  // Called synchronously at the transport boundary. The pass cannot reuse
+  // the reservation while awaiting its receipt. A lost reply spends all
+  // reserved starts and fences this pass until the next board reconciliation.
+  reserve(requested) {
+    const starts = this.check(requested);
+    if (!starts) return null;
+    const pass = this.pass;
+    const accelerated = this.mode === "fast";
+    pass.charged += starts;
+    this.sent++;
+    return {
+      starts,
+      settle: (confirmed) => {
+        const charged = confirmed ?? starts;
+        if (confirmed === null) {
+          this.unconfirmed += starts;
+          pass.ceiling = 0;
+        } else {
+          pass.charged -= starts - confirmed;
+          this.started += confirmed;
+          if (accelerated) this.acceleratedStarts += confirmed;
+        }
+        pass.running += charged;
+        this.guard.consumeStarts(charged);
+        this.balance = Math.max(0, this.balance - charged);
+        for (let i = 0; i < charged; i++) this.starts.push(this.now());
+      },
+    };
+  }
+
+  snapshot() {
+    const values = this.latencies.toSorted((a, b) => a - b);
+    const pct = (p) => values[Math.ceil(p * values.length) - 1] ?? null;
+    return {
+      mode: this.mode,
+      ...this.limits(this.now()),
+      sent: this.sent,
+      started: this.started,
+      acceleratedStarts: this.acceleratedStarts,
+      unconfirmed: this.unconfirmed,
+      rechecksHeld: this.rechecksHeld,
+      gateway: { samples: this.probes, overOneSecond: this.overOneSecond },
+      recentGateway: {
+        samples: values.length,
+        overOneSecond: values.filter((v) => v > 1000).length,
+        p50: pct(0.5),
+        p95: pct(0.95),
+        p99: pct(0.99),
+      },
+    };
+  }
+}

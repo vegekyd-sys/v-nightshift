@@ -609,3 +609,23 @@ test("other create failures are not retried", async () => {
   await assert.rejects(adapter.applyAction({ idempotencyKey: "k", card: { title: "t", parents: ["a"], automation: {} } }, { cards: [] }), /at most 20/);
   assert.equal(creates, 1);
 });
+
+test("a hold arriving during model pinning defers the scoped dispatch", async () => {
+  let allowed = 2;
+  const calls = [];
+  const adapter = new WorkboardGatewayAdapter({
+    dispatchAdmission: {
+      check: (n) => Math.min(n, allowed),
+      reserve: () => { assert.fail("no start may be reserved under pressure"); },
+    },
+  });
+  adapter.pinSessionModel = async ({ cardIds }) => {
+    allowed = 0;
+    return { cardIds, failures: [] };
+  };
+  adapter.call = async (method) => { calls.push(method); return { started: [] }; };
+  const result = await adapter.dispatch(2, { cardIds: ["a", "b"], model: "provider/model" });
+  assert.deepEqual(calls, []);
+  assert.equal(result.deferred, true);
+  assert.deepEqual(result.startFailures, []);
+});

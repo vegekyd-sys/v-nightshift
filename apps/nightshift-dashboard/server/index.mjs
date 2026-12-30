@@ -1,5 +1,7 @@
 import { publicCallSummary } from "../../../packages/nightshift-core/src/workflow-calls.mjs";
-import { activeCardCount, warmupAdmission } from "./active-card-count.mjs";
+import { DispatchAdmission } from "./dispatch-admission.mjs";
+import { createLocalForegroundReader } from "./feishu-pressure.mjs";
+import { activeCardCount } from "./active-card-count.mjs";
 import { DispatchHoldLedger, dispatchHoldReason } from "./dispatch-hold-ledger.mjs";
 import { buildOverview, overviewDetails } from "./overview.mjs";
 import { needsYouQueue, projectScope } from "../client/src/attention.js";
@@ -126,10 +128,6 @@ const agentDbSlowAdmissionYellow = positiveInteger(process.env.NIGHTSHIFT_AGENT_
 const userHarmCooldownMs = positiveInteger(process.env.NIGHTSHIFT_USER_HARM_COOLDOWN_MS, 900_000, 7_200_000);
 const orphanedSessionMs = positiveInteger(process.env.NIGHTSHIFT_ORPHANED_SESSION_MS, 2_700_000, 86_400_000);
 // How soon to retry after a scheduler pass fails, doubling up to the ceiling.
-// New cards still in their first minutes, the heaviest on the agent database.
-// At most this many at once; a start waits for one to leave its window.
-const warmupWindowMs = positiveInteger(process.env.NIGHTSHIFT_WARMUP_WINDOW_MS, 90_000, 1_800_000);
-const warmupMaxCards = positiveInteger(process.env.NIGHTSHIFT_WARMUP_MAX_CARDS, 3, 36);
 const schedulerRetryMinMs = positiveInteger(process.env.NIGHTSHIFT_SCHEDULER_RETRY_MIN_MS, 10_000, 600_000);
 const schedulerRetryMaxMs = positiveInteger(process.env.NIGHTSHIFT_SCHEDULER_RETRY_MAX_MS, 120_000, 600_000);
 // After the Gateway returns from a restart, Night Shift waits this long before it
@@ -143,7 +141,30 @@ await mkdir(dataDir, { recursive: true });
 const store = new NightShiftStore(join(dataDir, "nightshift.sqlite"));
 // After a reconnect or a failed mutation, settled runs this recent are still read back.
 const recoveryRecentMs = positiveInteger(process.env.NIGHTSHIFT_RECOVERY_RECENT_MS, 2 * 60 * 60_000, 7 * 24 * 60 * 60_000);
+// The production board shares its local Gateway's DB91 state and Feishu
+// account. A lab or remote board must never inspect another host's state.
+const requireSignals = board === "nightshift";
+const foreground = requireSignals ? createLocalForegroundReader({
+  stateDir: process.env.OPENCLAW_STATE_DIR,
+  gatewayUrl: process.env.NIGHTSHIFT_GATEWAY_URL,
+  configPath: process.env.OPENCLAW_CONFIG_PATH,
+}) : null;
+const dispatchPressureGuard = new DispatchPressureGuard({
+  greenLatencyMs: gatewayGreenLatencyMs,
+  initialMaxActive: dispatchInitialMaxActive,
+  maxActive: schedulerMaxWorkboardActive,
+  maxStartCredits: dispatchStartCredits,
+  redLatencyMs: gatewayRedLatencyMs,
+  userHarmCooldownMs,
+});
+const admission = new DispatchAdmission({
+  guard: dispatchPressureGuard, foreground, requireSignals,
+  running: currentOccupancy,
+  ready: () => !shuttingDown && workboard.connected && !workboard.needsFullSnapshot && gatewayRestart.snapshot().status === "up" &&
+    !schedulerCircuit.snapshot().open,
+});
 const workboard = new WorkboardGatewayAdapter({
+  dispatchAdmission: admission,
   // At start-up the cache is empty, so recovery reads every card of the
   // projects this service can act on (never the archived ones). After a
   // reconnect or a failed mutation it reads only the cards that may have moved.
@@ -174,6 +195,19 @@ const readSession = createSessionReader({ getSession: (...args) => workboard.get
 const humanAttempts = new HumanAttemptController({ store, workboard, validateCompletion });
 const checkCompletionUrl = createCompletionUrlChecker();
 let cardCache = [];
+// A refresh replaces the array. During one turn, count the same snapshot
+// just once even if several model pins and a native dispatch recheck it.
+// Allow expired claims to age out between probes on an unchanged snapshot.
+let countedCards, countedAt, countedActive;
+function currentOccupancy() {
+  const at = Date.now();
+  if (cardCache !== countedCards || !(at >= countedAt && at - countedAt < 1_000)) {
+    countedCards = cardCache;
+    countedAt = at;
+    countedActive = activeCardCount(cardCache, at);
+  }
+  return countedActive;
+}
 let cardsUpdatedAt = null;
 let cardRefreshPromise = null;
 let cardRefreshScope = null;
@@ -198,16 +232,9 @@ const notificationCoordinator = notificationsEnabled
     })
   : null;
 const schedulerCircuit = new SchedulerCircuit({ cooldownMs: schedulerFailureCooldownMs, startWithProbe: true });
-const dispatchPressureGuard = new DispatchPressureGuard({
-  greenLatencyMs: gatewayGreenLatencyMs,
-  initialMaxActive: dispatchInitialMaxActive,
-  maxActive: schedulerMaxWorkboardActive,
-  maxStartCredits: dispatchStartCredits,
-  redLatencyMs: gatewayRedLatencyMs,
-  userHarmCooldownMs,
-});
 const probeAgentDbPressure = createAgentDbPressureProbe({
   enabled: agentDbPressureEnabled,
+  trackForeground: requireSignals,
   gatewayUrl: workboard.gatewayUrl,
   slowAdmissionYellow: agentDbSlowAdmissionYellow,
   unit: agentDbPressureUnit,
@@ -260,6 +287,7 @@ changeScheduler.start();
 workboard.onGatewayLifecycle((event) => {
   const before = gatewayRestart.snapshot().status;
   const after = gatewayRestart.observe(event);
+  if (after.status !== "up" || event.type === "disconnected") admission.invalidate("gateway-restart");
   if (after.status !== before) console.log(`Night Shift Gateway ${event.type}: ${before} -> ${after.status}`);
   if (after.status === "resuming") changeScheduler.enqueueAfter("gateway.resume", Math.max(0, Date.parse(after.resume.resumeAt) - Date.now()));
 });
@@ -338,8 +366,8 @@ async function handleApi(request, response, url) {
       schedulerEventMinIntervalMs,
       schedulerMode: "workboard-events",
       schedulerRepairIntervalMs,
-      dispatchPressure: dispatchPressureGuard.snapshot(activeCardCount(cardCache)),
-      dispatchWarmup: warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards }),
+      dispatchPressure: dispatchPressureGuard.snapshot(currentOccupancy()),
+      dispatchAdmission: admission.snapshot(),
       dispatchHolds: dispatchHolds.snapshot(),
       gatewayRestart: gatewayRestart.snapshot(),
       agentModel: { nightshift: serviceAgentModel(store) },
@@ -1296,20 +1324,24 @@ function runScheduler({ trigger = "manual" } = {}) {
     schedulerStartedAt = new Date().toISOString();
     lastSchedulerTrigger = trigger;
     const started = Date.now();
-    const pressure = dispatchPressureGuard.snapshot(activeCardCount(cardCache));
-    const warmup = warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards });
-    const dispatchMaxStarts = Math.min(schedulerDispatchMaxStarts, pressure.availableStarts, warmup.available);
-    // One serialized round shares one authoritative board snapshot. API mutations
-    // cannot interleave a takeover with a later tick using an older snapshot.
-    const result = await serializedOperation(() => runSchedulerPass({
-      dispatchMaxStarts,
-      dispatchEnabled: circuitDecision.dispatch && pressure.dispatchAllowed && dispatchMaxStarts > 0,
-      idleProjectConcurrency,
-      inspectSessions: trigger === "repair",
-      maxWorkboardActive: pressure.targetMaxActive,
-      store, runtime, workboard, refreshCards, syncContentItemsManifest,
-    }));
-    dispatchPressureGuard.consumeStarts(result.dispatched);
+    // Take the budget inside the serialized operation, not while waiting
+    // behind other board mutations. Each native start rechecks it at send.
+    const result = await serializedOperation(async () => {
+      const pressure = admission.beginPass();
+      try {
+        const dispatchMaxStarts = Math.min(schedulerDispatchMaxStarts, pressure.availableStarts);
+        return await runSchedulerPass({
+          dispatchMaxStarts,
+          dispatchEnabled: circuitDecision.dispatch && dispatchMaxStarts > 0,
+          idleProjectConcurrency,
+          inspectSessions: trigger === "repair",
+          maxWorkboardActive: pressure.targetMaxActive,
+          store, runtime, workboard, refreshCards, syncContentItemsManifest,
+        });
+      } finally {
+        admission.endPass();
+      }
+    });
     // A project read refused mid-pass because the Gateway began suspending:
     // hold now, and do not count it against the scheduler.
     const restartWarnings = result.warnings.filter(isGatewayRestartError);
@@ -1326,8 +1358,6 @@ function runScheduler({ trigger = "manual" } = {}) {
     await announceTransitions();
     warmOverview();
     if (result.retryAfterMs > 0) changeScheduler.enqueueAfter("dispatch.window", result.retryAfterMs);
-    // Starts held back by warm-up resume when a warming card leaves its window.
-    if (warmup.retryAfterMs > 0 && pressure.availableStarts > 0) changeScheduler.enqueueAfter("dispatch.warmup", warmup.retryAfterMs);
   })().catch((error) => {
     lastSchedulerAt = new Date().toISOString();
     if (isGatewayRestartError(error)) {
@@ -1347,6 +1377,7 @@ function runScheduler({ trigger = "manual" } = {}) {
 // An RPC refused with "unavailable during gateway suspension|restart": the
 // Gateway is going down even if its broadcast has not reached us.
 function holdForGateway(message) {
+  admission.invalidate("gateway-restart");
   const before = gatewayRestart.snapshot().status;
   const after = gatewayRestart.observe({ type: "suspended", phase: String(message).match(/during gateway (\w+)/i)?.[1] ?? "refused" });
   if (after.status !== before) console.log(`Night Shift Gateway refused work (${String(message).slice(0, 120)}): ${before} -> ${after.status}`);
@@ -1420,8 +1451,9 @@ function probeDispatchCapacity() {
   // A probe of a restarting Gateway would read as overload and brake dispatch.
   if (gatewayRestart.snapshot().status !== "up") return;
   if (dispatchPressureGuard.lastProbe && !cardCache.some(card => cardIsStartable(card, Date.now()))) return;
+  admission.beginProbe();
   capacityProbePromise = (async () => {
-    const running = activeCardCount(cardCache);
+    const running = currentOccupancy();
     let pressure;
     try {
       const [hostPressure, agentDbPressure] = await Promise.all([probeHostPressure(), probeAgentDbPressure()]);
@@ -1434,7 +1466,8 @@ function probeDispatchCapacity() {
       }
       pressure = dispatchPressureGuard.recordProbe({ error: error.message, running });
     }
-    if (pressure.dispatchAllowed && pressure.availableStarts > 0 && cardCache.some((card) => cardIsStartable(card, Date.now()))) {
+    admission.observe(pressure);
+    if (pressure.dispatchAllowed && admission.limits(Date.now()).available > 0 && cardCache.some((card) => cardIsStartable(card, Date.now()))) {
       changeScheduler.enqueue("gateway.capacity");
     }
   })().finally(() => {
@@ -1458,14 +1491,14 @@ function observeDispatchHold() {
     }
     return dispatching.get(instanceId);
   });
-  const running = activeCardCount(cardCache);
+  const running = currentOccupancy();
   const pressure = dispatchPressureGuard.snapshot(running);
-  const warmup = warmupAdmission(cardCache, { windowMs: warmupWindowMs, maxWarming: warmupMaxCards });
+  const pacing = admission.snapshot();
   const reason = dispatchHoldReason({
-    waiting, gatewayStatus: gatewayRestart.snapshot().status, circuitOpen: schedulerCircuit.snapshot().open, pressure, warmup,
+    waiting, gatewayStatus: gatewayRestart.snapshot().status, circuitOpen: schedulerCircuit.snapshot().open, pressure, pacing,
   });
   dispatchHolds.observe(reason, {
-    running, targetMaxActive: pressure.targetMaxActive, maxWarming: warmup.maxWarming,
+    running, targetMaxActive: pressure.targetMaxActive, pacing,
   });
 }
 
@@ -2463,6 +2496,7 @@ function shutdown() {
     finished = true;
     clearTimeout(forceTimer);
     Promise.resolve(workboard.close()).catch(() => undefined).finally(() => {
+      foreground?.close();
       store.close();
       process.exit(0);
     });
