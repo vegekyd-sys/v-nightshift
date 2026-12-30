@@ -273,15 +273,30 @@ export class WorkboardGatewayAdapter {
         return { deferred: false, retryAfterMs: null, started: [], startFailures: pinFailures };
       }
     }
-    // One scoped native dispatch lets Workboard own dependency, claim, Attempt,
-    // Session and same-owner concurrency decisions. It also avoids one Gateway
-    // round trip and one serialized sleep per card.
-    const params = {
-      boardId: this.board,
-      cardIds: scopedCardIds,
-      maxStarts: check(Math.min(budget.starts, scopedCardIds.length)),
-    };
-    if (!params.maxStarts) return defer();
+    const limit = check(Math.min(budget.starts, scopedCardIds.length));
+    if (!limit) return defer();
+    if (!admission) return this.dispatchScoped(scopedCardIds, limit, pinFailures);
+
+    // Workboard still chooses the eligible card within the project. Wait
+    // for its receipt and remove that card before checking the next send.
+    const started = [];
+    const startFailures = [...pinFailures];
+    while (started.length < limit && scopedCardIds.length && check(1)) {
+      const result = await this.dispatchScoped(scopedCardIds, 1, []);
+      if (result.deferred) break;
+      started.push(...result.started);
+      startFailures.push(...result.startFailures);
+      if (result.startFailures.length || !result.started.length) {
+        return { deferred: false, retryAfterMs: null, started, startFailures };
+      }
+      scopedCardIds = scopedCardIds.filter(id => id !== result.started[0].cardId);
+    }
+    return { deferred: started.length === 0, retryAfterMs: null, started, startFailures };
+  }
+
+  async dispatchScoped(scopedCardIds, maxStarts, pinFailures) {
+    const admission = this.dispatchAdmission;
+    const params = { boardId: this.board, cardIds: scopedCardIds, maxStarts };
     let reservation, result;
     const beforeSend = admission && (() => {
       reservation = admission.reserve(params.maxStarts);
@@ -291,7 +306,7 @@ export class WorkboardGatewayAdapter {
     });
     try {
       result = await this.call("workboard.cards.dispatchWithOptions", params, beforeSend);
-      if (result === RPC_DEFERRED) return defer();
+      if (result === RPC_DEFERRED) return { deferred: true, retryAfterMs: null, started: [], startFailures: pinFailures };
       const allowed = new Set(scopedCardIds);
       if (admission && (!Array.isArray(result.started) || result.started.length > params.maxStarts)) {
         throw new Error("Invalid native dispatch start count");

@@ -236,7 +236,7 @@ test("deferred journal + DB ingress + real guard constrain an otherwise fully gr
   }
   assert.deepEqual(launches, [185000, 215000, 245000, 275000, 305000, 335000]);
   assert.equal(admission.snapshot().deferredStarts, 6);
-  assert.equal(admission.snapshot().acceleratedStarts, 0);
+  assert.equal(admission.snapshot().additionalStarts, 0);
 });
 
 test("a shorter configured journal window must not leave an unseen interval", async (t) => {

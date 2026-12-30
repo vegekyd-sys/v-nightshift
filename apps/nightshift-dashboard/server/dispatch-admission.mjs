@@ -1,5 +1,5 @@
 // PressureGuard owns the live concurrency ceiling and every yellow/red hold.
-// This second limit paces actual new launches independently of card lifetime.
+// Reuse the guard’s green credits across projects, with rolling safety limits.
 // One serialized pass may span many projects, model pins and socket awaits.
 export class DispatchAdmission {
   constructor({ guard, foreground, running, ready, now = Date.now, requireSignals = true }) {
@@ -17,13 +17,13 @@ export class DispatchAdmission {
     this.reopenAllowance = null;
     this.lastAt = null;
     this.pass = null;
-    this.balance = 0;
-    this.quietSince = null;
+    this.deferredBalance = 0;
+    this.deferredSince = null;
     this.mode = "hold";
     this.reason = "no-probe";
     this.sent = 0;
     this.started = 0;
-    this.acceleratedStarts = 0;
+    this.additionalStarts = 0;
     this.deferredStarts = 0;
     this.unconfirmed = 0;
     this.rechecksHeld = 0;
@@ -83,8 +83,8 @@ export class DispatchAdmission {
     if (reason === "gateway-restart" && this.pendingSince !== null) this.rejectPendingProbe = true;
     this.inspection = null;
     this.reopenAllowance = null;
-    this.balance = 0;
-    this.quietSince = null;
+    this.deferredBalance = 0;
+    this.deferredSince = null;
     this.mode = "hold";
     this.reason = reason;
     if (this.pass) this.pass.ceiling = 0;
@@ -128,7 +128,7 @@ export class DispatchAdmission {
       // The first post-reopen observation can admit at most one launch.
       const closedMs = inspection.reopened - inspection.at;
       gap = Math.max(0, gap - closedMs);
-      if (this.quietSince !== null) this.quietSince += closedMs;
+      if (this.deferredSince !== null) this.deferredSince += closedMs;
       this.reopenAllowance = 1;
     }
     if (deferred) {
@@ -138,29 +138,19 @@ export class DispatchAdmission {
       if (this.mode !== "deferred") {
         this.invalidate("feishu-queue");
         this.mode = "deferred";
-        this.quietSince = at;
+        this.deferredSince = at;
       }
-      if (at - this.quietSince < 60_000) return;
-      this.balance = this.reason ? 1 : Math.min(1, this.balance + gap / 30_000);
+      if (at - this.deferredSince < 60_000) return;
+      this.deferredBalance = this.reason ? 1 : Math.min(1, this.deferredBalance + gap / 30_000);
       this.reason = null;
       return;
     }
     if (this.mode === "deferred") this.invalidate("feishu-handoff");
-    const quiet = this.hasHeadroom(pressure);
-    if (quiet) this.quietSince ??= at;
-    else this.quietSince = null;
-    const fast = this.quietSince !== null && at - this.quietSince >= 60_000;
-    // One initial start (including the guard's one-start recovery). Do not
-    // backfill credits across a missed poll, a cooldown or an idle board.
-    // Probe completion jitter cancels over a continuous interval. Clamping
-    // each positive jitter to 5 s would often turn a 15 s pace into 20 s.
-    const earned = this.mode === "hold" ? 0 : gap / (fast ? 10_000 : 15_000);
-    this.balance = this.mode === "hold" ? 1 : Math.min(fast ? 2 : 1, this.balance + earned);
-    // A downgrade can only shrink an already-open pass. Do not return a
-    // second seat later just because one normal pacing interval elapsed.
-    if (this.pass?.probeWait && !quiet) this.pass.ceiling = 0;
-    else if (this.pass && !fast) this.pass.ceiling = Math.min(1, this.pass.ceiling);
-    this.mode = fast ? "fast" : "normal";
+    // The existing guard already earns one credit per green probe and the
+    // adapter enforces the configured burst window. Do not rate-limit twice.
+    if (this.mode === "hold") this.reopenAllowance = 1;
+    this.mode = "normal";
+    if (this.pass?.probeWait && !this.hasHeadroom(pressure)) this.pass.ceiling = 0;
     this.reason = null;
   }
 
@@ -180,17 +170,13 @@ export class DispatchAdmission {
     );
   }
 
-  // Advisory only. A brief same-boot inspection costs the closed time, so
-  // even three healthy 5s polls can be just short of one 15s credit. Let
-  // the next existing probe decide. No speculative credit or additional RPC.
+  // Only wait for the existing post-inspection probe, never for credits.
   probeWaitMs(intervalMs) {
-    if (this.pass || !this.ready() || !["normal", "fast"].includes(this.mode)) return 0;
+    if (this.pass || !this.ready() || this.mode !== "normal") return 0;
     const { last30s, last5m, reason } = this.limits(this.now());
     if (last30s >= 4 || last5m >= 24) return 0;
-    const reopened = reason === "gateway-restart" && this.inspection?.reopened != null;
-    if (!reopened && reason !== "start-pacing") return 0;
+    if (reason !== "gateway-restart" || this.inspection?.reopened == null) return 0;
     const delay = Math.min(intervalMs, 5_000);
-    if (this.balance + delay / (this.mode === "fast" ? 10_000 : 15_000) < 1) return 0;
     const pressure = this.guard.snapshot(this.running());
     return pressure.dispatchAllowed && !this.blocker(pressure) && this.hasHeadroom(pressure) ? delay : 0;
   }
@@ -240,16 +226,20 @@ export class DispatchAdmission {
     return null;
   }
 
-  limits(at) {
+  limits(at, pressure = this.guard.snapshot(this.running())) {
     this.starts = this.starts.filter((t) => at - t < 300_000);
     const last30s = this.starts.filter((t) => at - t < 30_000).length;
     const last5m = this.starts.length;
     if (this.inspection) return { last30s, last5m, available: 0, reason: "gateway-restart" };
-    const credits = Math.min(this.reopenAllowance ?? 2, Math.floor(this.balance + 1e-9));
+    const credits = Math.min(
+      pressure.availableStarts,
+      this.reopenAllowance ?? Infinity,
+      this.mode === "deferred" ? Math.floor(this.deferredBalance + 1e-9) : Infinity,
+    );
     const rollingLimit = this.mode === "deferred" ? 1 : 4;
     const reason =
       this.reason ??
-      (last30s >= rollingLimit ? "starts-30s" : last5m >= 24 ? "starts-5m" : credits === 0 ? "start-pacing" : null);
+      (last30s >= rollingLimit ? "starts-30s" : last5m >= 24 ? "starts-5m" : credits === 0 ? "awaiting-probe" : null);
     return { last30s, last5m, available: reason ? 0 : Math.min(credits, rollingLimit - last30s, 24 - last5m), reason };
   }
 
@@ -258,7 +248,7 @@ export class DispatchAdmission {
     if (probeWait === "timeout") this.probeWaitTimeouts++;
     const n = this.running();
     const pressure = this.guard.snapshot(n);
-    const ceiling = Math.min(pressure.availableStarts, this.limits(this.now()).available);
+    const ceiling = this.limits(this.now(), pressure).available;
     this.pass = { running: n, ceiling, charged: 0, probeWait };
     return { targetMaxActive: pressure.targetMaxActive, availableStarts: this.check(ceiling) };
   }
@@ -292,8 +282,7 @@ export class DispatchAdmission {
     return Math.min(
       requested,
       this.pass.ceiling - this.pass.charged,
-      pressure.availableStarts,
-      this.limits(this.now()).available,
+      this.limits(this.now(), pressure).available,
     );
   }
 
@@ -304,7 +293,7 @@ export class DispatchAdmission {
     const starts = this.check(requested);
     if (!starts) return null;
     const pass = this.pass;
-    const accelerated = this.mode === "fast";
+    const additional = pass.charged > 0;
     const deferred = this.mode === "deferred";
     pass.charged += starts;
     this.sent++;
@@ -319,13 +308,13 @@ export class DispatchAdmission {
           pass.charged -= starts - confirmed;
           this.started += confirmed;
           if (pass.probeWait === "observed") this.alignedStarts += confirmed;
-          if (accelerated) this.acceleratedStarts += confirmed;
+          if (additional) this.additionalStarts += confirmed;
           if (deferred) this.deferredStarts += confirmed;
         }
         if (charged && this.reopenAllowance !== null) this.reopenAllowance = 0;
         pass.running += charged;
         this.guard.consumeStarts(charged);
-        this.balance = Math.max(0, this.balance - charged);
+        if (deferred && charged) this.deferredBalance = 0;
         for (let i = 0; i < charged; i++) this.starts.push(this.now());
       },
     };
@@ -339,7 +328,7 @@ export class DispatchAdmission {
       ...this.limits(this.now()),
       sent: this.sent,
       started: this.started,
-      acceleratedStarts: this.acceleratedStarts,
+      additionalStarts: this.additionalStarts,
       deferredStarts: this.deferredStarts,
       unconfirmed: this.unconfirmed,
       rechecksHeld: this.rechecksHeld,
