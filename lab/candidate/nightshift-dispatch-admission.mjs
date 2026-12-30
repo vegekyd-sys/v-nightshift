@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DEFERRED_CLAIM_SQL } from "../../apps/nightshift-dashboard/server/feishu-deferred.mjs";
 import { createForegroundReader } from "../../apps/nightshift-dashboard/server/feishu-pressure.mjs";
 
 const data = realpathSync(process.env.VLAB_CANDIDATE_DATA);
@@ -27,6 +28,13 @@ try {
     const rows = plan.all('["feishu","default"]', status);
     assert.ok(rows.every(row => row.detail.includes("SEARCH") && row.detail.includes("COVERING INDEX")));
   }
+  const deferredPlan = verify.prepare("EXPLAIN QUERY PLAN " + DEFERRED_CLAIM_SQL)
+    .all({ ":queue": '["feishu","default"]' });
+  assert.equal(deferredPlan.filter(({ detail }) => detail.includes("SEARCH channel_ingress_events")).length, 3);
+  assert.ok(!deferredPlan.some(({ detail }) => detail.includes("SCAN channel_ingress_events") || detail.includes("TEMP B-TREE")));
+  // A nonexistent queue validates the protocol query against real DB91
+  // without requesting any user's live message identifiers.
+  assert.deepEqual(verify.prepare(DEFERRED_CLAIM_SQL).all({ ":queue": '["feishu","candidate-nonexistent"]' }), []);
   const before = statSync(path).mtimeMs;
   for (let i = 0; i < 100; i++) assert.notEqual(reader.read(), "feishu-unobserved");
   assert.equal(statSync(path).mtimeMs, before);

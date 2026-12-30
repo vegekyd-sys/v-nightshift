@@ -19,7 +19,7 @@ const LEASE_TIMEOUT = "coordinator wait exceeded";
 const SLOW_ADMISSION = "slow direct Agent DB process writer admission";
 // Agents quote the timeout text in their own card notes. Only the Gateway's
 // run-end line, which carries the runId, counts as a timeout.
-const FOREGROUND_GREP = "dispatching to agent|firsttext-e2e[.]1|queued behind active work";
+const FOREGROUND_GREP = "dispatching to agent|firsttext-e2e[.]1|queued behind active work|queued receipt reaction failed";
 const JOURNAL_GREP = `${RUN_END}.*${LEASE_TIMEOUT}|${SLOW_ADMISSION}`;
 
 export function classifyAgentDbLines(lines) {
@@ -63,6 +63,7 @@ export function createAgentDbPressureProbe({
   minIntervalMs = 15_000,
   unitCheckIntervalMs = 600_000,
   trackForeground = false,
+  foreground = null,
 } = {}) {
   let local = false;
   try { local = ["localhost", "127.0.0.1", "[::1]"].includes(new URL(gatewayUrl).hostname); } catch {}
@@ -116,6 +117,7 @@ export function createAgentDbPressureProbe({
       const counts = classifyAgentDbLines(lines);
       lastReadAt = at;
       const foregroundBusy = trackForeground ? repliesInFlight(lines, at) || at < unobservedUntil : null;
+      if (trackForeground && at >= unobservedUntil) foreground?.observeJournal?.(lines, at);
       const level = agentDbPressureLevel(counts, { slowAdmissionYellow });
       cached = {
         enabled: true,

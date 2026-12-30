@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createDeferredClaims } from "./feishu-deferred.mjs";
 
 // Only a co-located Gateway can supply the authoritative ingress queue.
 // Account names come from the same config the RPC client uses. Never log it.
@@ -23,7 +24,8 @@ export function createLocalForegroundReader({ stateDir, gatewayUrl, configPath }
 // An adopted Feishu message leaves the durable queue BEFORE the first
 // visible push. Never interpret "completed" here as a delivered answer.
 // Each scalar is a single index seek, even with years of history. Do not
-// select the payload, scan active sessions, or hold a read transaction.
+// scan active sessions or hold a read transaction. Only confirmed lane
+// releases need the separate, bounded protocol ID lookup.
 const INGRESS = `
  SELECT
  (SELECT received_at FROM channel_ingress_events INDEXED BY idx_channel_ingress_pending
@@ -53,9 +55,12 @@ export function createForegroundReader({ path, accounts = ["default"], now = Dat
     inode = file.ino;
   }
   let holdUntil = 0;
+  const receipts = createDeferredClaims();
+  let deferredToken = null;
   let seen = false;
   return {
     close,
+    observeJournal: receipts.observe,
     // Even if a message was adopted between two journal reads, suppress
     // acceleration until the reply tracker has had a full lookback window.
     recentHandoff: () => !seen || now() < holdUntil + 105_000,
@@ -64,15 +69,29 @@ export function createForegroundReader({ path, accounts = ["default"], now = Dat
         connect();
         const at = now();
         let queued = false;
+        let deferred = null;
         for (const queue of queues) {
           const row = query.get({ ":queue": queue });
-          if (row.pending !== null || row.claimed !== null) queued = true;
+          if (row.pending !== null) queued = true;
+          if (!queued && row.claimed !== null) {
+            // Never treat a crowd of queued users as a single follow-up.
+            if (deferred) queued = true;
+            else {
+              deferred = receipts.match(db, queue, row.claimed, at);
+              if (!deferred) queued = true;
+            }
+          }
           if (row.adopted !== null) holdUntil = Math.max(holdUntil, row.adopted + 15_000);
         }
+        if (deferredToken && deferredToken !== deferred?.token) holdUntil = Math.max(holdUntil, at + 15_000);
+        deferredToken = deferred?.token ?? null;
+        if (deferred) holdUntil = Math.max(holdUntil, deferred.lastInteraction + 15_000);
         if (queued || holdUntil) seen = true;
         // A message observed waiting might finish out of arrival order.
         if (queued) holdUntil = Math.max(holdUntil, at + 15_000);
-        return queued ? "feishu-queue" : at < holdUntil ? "feishu-handoff" : null;
+        if (queued || (deferred && at < holdUntil + 105_000)) return "feishu-queue";
+        if (at < holdUntil) return "feishu-handoff";
+        return deferred ? "feishu-deferred" : null;
       } catch {
         close();
         return "feishu-unobserved";

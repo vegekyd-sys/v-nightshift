@@ -235,6 +235,7 @@ const schedulerCircuit = new SchedulerCircuit({ cooldownMs: schedulerFailureCool
 const probeAgentDbPressure = createAgentDbPressureProbe({
   enabled: agentDbPressureEnabled,
   trackForeground: requireSignals,
+  foreground,
   gatewayUrl: workboard.gatewayUrl,
   slowAdmissionYellow: agentDbSlowAdmissionYellow,
   unit: agentDbPressureUnit,
