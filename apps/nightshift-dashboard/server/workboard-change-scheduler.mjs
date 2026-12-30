@@ -1,9 +1,13 @@
+// Only automatic, coalescible work may wait for the regular capacity poll.
+const AUTOMATIC_TRIGGERS = new Set(["workboard.changed", "gateway.capacity", "coalesced"]);
+
 export class WorkboardChangeScheduler {
   constructor({
     debounceMs = 100,
     minRunIntervalMs = 5_000,
     now = Date.now,
     onError = () => {},
+    probeWaitMs = () => 0,
     repairIntervalMs = 300_000,
     run,
     setIntervalFn = setInterval,
@@ -16,6 +20,8 @@ export class WorkboardChangeScheduler {
     this.minRunIntervalMs = minRunIntervalMs;
     this.now = now;
     this.onError = onError;
+    this.probeWaitMs = probeWaitMs;
+    this.probeTimer = null;
     this.repairIntervalMs = repairIntervalMs;
     this.run = run;
     this.setIntervalFn = setIntervalFn;
@@ -48,6 +54,10 @@ export class WorkboardChangeScheduler {
   enqueue(trigger) {
     if (this.stopped) return;
     this.pending.add(trigger);
+    if (this.probeTimer) {
+      if (!AUTOMATIC_TRIGGERS.has(trigger)) this.probeFinished("preempted");
+      return;
+    }
     if (this.running || this.debounceTimer) return;
     const intervalDelay = this.lastRunAt === null ? 0 : Math.max(0, this.lastRunAt + this.minRunIntervalMs - this.now());
     this.debounceTimer = this.setTimeoutFn(() => {
@@ -71,13 +81,37 @@ export class WorkboardChangeScheduler {
     this.delayedTimer.unref?.();
   }
 
-  async flush() {
-    if (this.stopped || this.running || this.pending.size === 0) return;
-    this.running = true;
+  probeFinished(outcome = "observed") {
+    if (!this.probeTimer) return;
+    this.clearTimeoutFn(this.probeTimer);
+    this.probeTimer = null;
+    this.flush(outcome).catch(this.onError);
+  }
+
+  async flush(probeWait = null) {
+    if (this.stopped || this.running || this.probeTimer || this.pending.size === 0) return;
     const triggers = [...this.pending];
+    // A pass with a zero budget would start a full minimum interval. Wait
+    // once, before taking any lock or snapshot. A timeout only runs the
+    // ordinary checks, and an arriving repair or operator action runs now.
+    if (!probeWait && triggers.every((trigger) => AUTOMATIC_TRIGGERS.has(trigger))) {
+      const delay = this.probeWaitMs();
+      if (delay > 0) {
+        const timer = this.setTimeoutFn(() => {
+          if (this.probeTimer === timer) this.probeFinished("timeout");
+        }, Math.min(delay, 5_000));
+        this.probeTimer = timer;
+        timer.unref?.();
+        return;
+      }
+    }
+    this.running = true;
     this.pending.clear();
     try {
-      await this.run({ trigger: triggers.includes("repair") ? "repair" : triggers.join("+") });
+      await this.run({
+        trigger: triggers.includes("repair") ? "repair" : triggers.join("+"),
+        ...(probeWait ? { probeWait } : {}),
+      });
     } finally {
       this.lastRunAt = this.now();
       this.running = false;
@@ -89,6 +123,8 @@ export class WorkboardChangeScheduler {
     this.stopped = true;
     this.unsubscribe?.();
     this.unsubscribe = null;
+    if (this.probeTimer) this.clearTimeoutFn(this.probeTimer);
+    this.probeTimer = null;
     if (this.debounceTimer) this.clearTimeoutFn(this.debounceTimer);
     if (this.initialTimer) this.clearTimeoutFn(this.initialTimer);
     if (this.delayedTimer) this.clearTimeoutFn(this.delayedTimer);

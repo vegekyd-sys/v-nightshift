@@ -275,6 +275,7 @@ let schedulerRetryMs = 0;
 const changeScheduler = new WorkboardChangeScheduler({
   debounceMs: schedulerEventDebounceMs,
   minRunIntervalMs: schedulerEventMinIntervalMs,
+  probeWaitMs: () => dispatchHolds.snapshot().current?.reason ? admission.probeWaitMs(gatewayCapacityProbeIntervalMs) : 0,
   onError: (error) => {
     console.error(`Night Shift event scheduler failed: ${error.message}`);
     scheduleSchedulerRetry();
@@ -1310,7 +1311,7 @@ async function ensureSeedInstance() {
   await startInstance({ ...seed, workflowSha256: release.workflowSha256 });
 }
 
-function runScheduler({ trigger = "manual" } = {}) {
+function runScheduler({ trigger = "manual", probeWait } = {}) {
   if (schedulerPromise) return schedulerPromise;
   // The Gateway is restarting: nothing is dispatched or judged until it is back.
   const restartGate = gatewayRestart.gate({ connected: workboard.connected, bootId: workboard.bootId });
@@ -1328,7 +1329,7 @@ function runScheduler({ trigger = "manual" } = {}) {
     // Take the budget inside the serialized operation, not while waiting
     // behind other board mutations. Each native start rechecks it at send.
     const result = await serializedOperation(async () => {
-      const pressure = admission.beginPass();
+      const pressure = admission.beginPass({ probeWait });
       try {
         const dispatchMaxStarts = Math.min(schedulerDispatchMaxStarts, pressure.availableStarts);
         return await runSchedulerPass({
@@ -1471,6 +1472,7 @@ function probeDispatchCapacity() {
     if (pressure.dispatchAllowed && admission.limits(Date.now()).available > 0 && cardCache.some((card) => cardIsStartable(card, Date.now()))) {
       changeScheduler.enqueue("gateway.capacity");
     }
+    changeScheduler.probeFinished();
   })().finally(() => {
     capacityProbePromise = null;
   });

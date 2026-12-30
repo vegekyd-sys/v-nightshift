@@ -27,6 +27,9 @@ export class DispatchAdmission {
     this.deferredStarts = 0;
     this.unconfirmed = 0;
     this.rechecksHeld = 0;
+    this.probeWaits = 0;
+    this.probeWaitTimeouts = 0;
+    this.alignedStarts = 0;
     this.latencies = [];
     this.probes = 0;
     this.overOneSecond = 0;
@@ -143,18 +146,7 @@ export class DispatchAdmission {
       return;
     }
     if (this.mode === "deferred") this.invalidate("feishu-handoff");
-    const host = pressure.hostPressure;
-    const db = pressure.agentDbPressure;
-    const quiet =
-      this.foreground &&
-      !this.foreground.recentHandoff?.() &&
-      host?.enabled &&
-      db?.level === "green" &&
-      db.foregroundBusy === false &&
-      db.slowAdmissions === 0 &&
-      host.availableMiB > host.admissionReserveMiB + host.totalMiB * 0.05 &&
-      pressure.lastProbe.latencyMs < 500 &&
-      pressure.harmCeiling === null;
+    const quiet = this.hasHeadroom(pressure);
     if (quiet) this.quietSince ??= at;
     else this.quietSince = null;
     const fast = this.quietSince !== null && at - this.quietSince >= 60_000;
@@ -166,9 +158,41 @@ export class DispatchAdmission {
     this.balance = this.mode === "hold" ? 1 : Math.min(fast ? 2 : 1, this.balance + earned);
     // A downgrade can only shrink an already-open pass. Do not return a
     // second seat later just because one normal pacing interval elapsed.
-    if (this.pass && !fast) this.pass.ceiling = Math.min(1, this.pass.ceiling);
+    if (this.pass?.probeWait && !quiet) this.pass.ceiling = 0;
+    else if (this.pass && !fast) this.pass.ceiling = Math.min(1, this.pass.ceiling);
     this.mode = fast ? "fast" : "normal";
     this.reason = null;
+  }
+
+  hasHeadroom(pressure) {
+    const host = pressure.hostPressure;
+    const db = pressure.agentDbPressure;
+    return (
+      this.foreground &&
+      !this.foreground.recentHandoff?.() &&
+      host?.enabled &&
+      db?.level === "green" &&
+      db.foregroundBusy === false &&
+      db.slowAdmissions === 0 &&
+      host.availableMiB > host.admissionReserveMiB + host.totalMiB * 0.05 &&
+      pressure.lastProbe.latencyMs < 500 &&
+      pressure.harmCeiling === null
+    );
+  }
+
+  // Advisory only. A brief same-boot inspection costs the closed time, so
+  // even three healthy 5s polls can be just short of one 15s credit. Let
+  // the next existing probe decide. No speculative credit or additional RPC.
+  probeWaitMs(intervalMs) {
+    if (this.pass || !this.ready() || !["normal", "fast"].includes(this.mode)) return 0;
+    const { last30s, last5m, reason } = this.limits(this.now());
+    if (last30s >= 4 || last5m >= 24) return 0;
+    const reopened = reason === "gateway-restart" && this.inspection?.reopened != null;
+    if (!reopened && reason !== "start-pacing") return 0;
+    const delay = Math.min(intervalMs, 5_000);
+    if (this.balance + delay / (this.mode === "fast" ? 10_000 : 15_000) < 1) return 0;
+    const pressure = this.guard.snapshot(this.running());
+    return pressure.dispatchAllowed && !this.blocker(pressure) && this.hasHeadroom(pressure) ? delay : 0;
   }
 
   blocker(pressure) {
@@ -229,11 +253,13 @@ export class DispatchAdmission {
     return { last30s, last5m, available: reason ? 0 : Math.min(credits, rollingLimit - last30s, 24 - last5m), reason };
   }
 
-  beginPass() {
+  beginPass({ probeWait } = {}) {
+    if (probeWait) this.probeWaits++;
+    if (probeWait === "timeout") this.probeWaitTimeouts++;
     const n = this.running();
     const pressure = this.guard.snapshot(n);
     const ceiling = Math.min(pressure.availableStarts, this.limits(this.now()).available);
-    this.pass = { running: n, ceiling, charged: 0 };
+    this.pass = { running: n, ceiling, charged: 0, probeWait };
     return { targetMaxActive: pressure.targetMaxActive, availableStarts: this.check(ceiling) };
   }
 
@@ -254,6 +280,13 @@ export class DispatchAdmission {
     if (reason) {
       this.rechecksHeld++;
       this.invalidate(reason);
+      return 0;
+    }
+    // An aligned pass started with no budget. Do not use it to add work
+    // during a reply or after headroom has declined, even on green.
+    if (this.pass.probeWait && !this.hasHeadroom(pressure)) {
+      this.rechecksHeld++;
+      this.pass.ceiling = 0;
       return 0;
     }
     return Math.min(
@@ -285,6 +318,7 @@ export class DispatchAdmission {
         } else {
           pass.charged -= starts - confirmed;
           this.started += confirmed;
+          if (pass.probeWait === "observed") this.alignedStarts += confirmed;
           if (accelerated) this.acceleratedStarts += confirmed;
           if (deferred) this.deferredStarts += confirmed;
         }
@@ -309,6 +343,9 @@ export class DispatchAdmission {
       deferredStarts: this.deferredStarts,
       unconfirmed: this.unconfirmed,
       rechecksHeld: this.rechecksHeld,
+      probeWaits: this.probeWaits,
+      probeWaitTimeouts: this.probeWaitTimeouts,
+      alignedStarts: this.alignedStarts,
       gateway: { samples: this.probes, overOneSecond: this.overOneSecond },
       recentGateway: {
         samples: values.length,

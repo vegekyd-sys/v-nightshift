@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { WorkboardChangeScheduler } from "./workboard-change-scheduler.mjs";
 import { GatewayRestartHold } from "../../../packages/nightshift-core/src/gateway-restart-hold.mjs";
 import { DispatchAdmission } from "./dispatch-admission.mjs";
 import { DispatchPressureGuard } from "./dispatch-pressure-guard.mjs";
@@ -539,4 +540,204 @@ test("a probe gap or a second closure cannot reuse a prior inspection", () => {
     assert.equal(f.admission.snapshot().mode, "normal");
     assert.equal(f.admission.snapshot().available, 1);
   }
+});
+
+// Let the real change scheduler, admission guard and adapter share one clock.
+// A timer firing is only a scheduling event. It must never supply a probe.
+function scheduled(f) {
+  const timers = [];
+  const runs = [];
+  const scheduler = new WorkboardChangeScheduler({
+    now: () => f.time,
+    minRunIntervalMs: 15_000,
+    probeWaitMs: () => f.admission.probeWaitMs(5000),
+    workboard: { onChange() { return () => {}; } },
+    setIntervalFn: () => ({ unref() {} }),
+    clearIntervalFn() {},
+    setTimeoutFn: (fn, delay) => {
+      const timer = { fn, delay, unref() {} };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeoutFn(timer) { timer.cleared = true; },
+    run: async (input) => {
+      runs.push(input);
+      const pass = f.admission.beginPass(input);
+      try {
+        if (pass.availableStarts) await f.launch();
+      } finally {
+        f.admission.endPass();
+      }
+    },
+  });
+  scheduler.start();
+  scheduler.enqueue("workboard.changed");
+  timers.at(-1).fn();
+  return { scheduler, timers, runs };
+}
+
+const settleTimers = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a short inspection must not turn 22 ms short of one credit into a whole lost pass", async () => {
+  const f = fixture();
+  const g = lifecycle(f);
+  f.admission.beginPass();
+  await f.launch(1);
+  f.admission.endPass();
+  g.fresh(10, 5000);
+  f.time += 2000;
+  g.close();
+  g.reopen(22);
+  g.fresh(10, 2978);
+  g.fresh(10, 5000);
+  f.time += 1400;
+  assert.equal(f.admission.snapshot().reason, "start-pacing");
+  const { scheduler, runs, timers } = scheduled(f);
+  await settleTimers();
+  assert.equal(runs.length, 0);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.admission.pass, null);
+  const timeout = timers.at(-1);
+  assert.equal(timeout.delay, 5000);
+  g.fresh(10, 3600);
+  scheduler.enqueue("gateway.capacity");
+  scheduler.probeFinished();
+  await settleTimers();
+  assert.equal(runs.length, 1);
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.admission.snapshot().alignedStarts, 1);
+  assert.equal(timeout.cleared, true);
+  scheduler.enqueue("workboard.changed");
+  assert.equal(timers.at(-1).delay, 15_000);
+  scheduler.stop();
+});
+
+test("a pass after an aborted idle check can wait for one new observation but cannot reuse the old probe", async () => {
+  for (const scenario of ["green", "timeout", "red", "message", "handoff", "late-message", "new-boot"]) {
+    const f = fixture();
+    const g = lifecycle(f);
+    f.advance(80);
+    g.close();
+    g.reopen();
+    const { scheduler, runs, timers } = scheduled(f);
+    await settleTimers();
+    assert.equal(runs.length, 0);
+    const timeout = timers.at(-1);
+    if (scenario === "timeout") {
+      f.time += timeout.delay;
+      timeout.fn();
+    } else {
+      if (scenario === "message") f.foreground = "feishu-queue";
+      if (scenario === "handoff") f.foreground = "feishu-handoff";
+      if (scenario === "new-boot") g.notify({ type: "connected", bootId: "new" });
+      if (scenario === "late-message") f.atConnect = () => { f.foreground = "feishu-queue"; };
+      g.fresh(scenario === "red" ? 3500 : 10, 2700);
+      scheduler.probeFinished();
+    }
+    await settleTimers();
+    assert.equal(runs.length, 1);
+    assert.equal(f.sent.length, scenario === "green" ? 1 : 0, scenario);
+    assert.equal(f.admission.snapshot().alignedStarts, scenario === "green" ? 1 : 0);
+    assert.equal(f.admission.snapshot().probeWaitTimeouts, scenario === "timeout" ? 1 : 0);
+    if (scenario === "green") assert.equal(f.sent[0].params.maxStarts, 1);
+    if (scenario === "late-message") assert.ok(f.admission.snapshot().rechecksHeld > 0);
+    scheduler.probeFinished();
+    timeout.fn();
+    await settleTimers();
+    assert.equal(runs.length, 1);
+    scheduler.stop();
+  }
+});
+
+test("operator work and repair preempt a pending scheduling wait, stopping cancels it", async () => {
+  for (const trigger of ["repair", "decision.decided", "queue.priority.changed", "shutdown"]) {
+    const f = fixture();
+    const g = lifecycle(f);
+    f.advance(70);
+    g.close();
+    g.reopen();
+    const { scheduler, runs, timers } = scheduled(f);
+    await settleTimers();
+    assert.equal(runs.length, 0);
+    const timeout = timers.at(-1);
+    if (trigger === "shutdown") scheduler.stop();
+    else scheduler.enqueue(trigger);
+    await settleTimers();
+    assert.equal(timeout.cleared, true);
+    assert.equal(f.sent.length, 0);
+    if (trigger !== "shutdown") assert.ok(runs[0].trigger.includes(trigger));
+    g.fresh();
+    scheduler.probeFinished();
+    timeout.fn();
+    await settleTimers();
+    assert.equal(runs.length, trigger === "shutdown" ? 0 : 1);
+    scheduler.stop();
+  }
+});
+
+test("an aligned pass needs spare capacity all the way to the transport, even on a green probe", async () => {
+  for (const pressure of [
+    { db: { foregroundBusy: true } }, { db: { slowAdmissions: 1 } },
+    { host: { availableMiB: 14_000 } }, { ms: 600 },
+  ]) {
+    for (const duringConnect of [false, true]) {
+      const f = fixture();
+      const g = lifecycle(f);
+      f.advance(70);
+      g.close();
+      g.reopen();
+      const { scheduler, runs } = scheduled(f);
+      assert.equal(runs.length, 0);
+      f.time += 3000;
+      f.admission.beginProbe();
+      f.probe(duringConnect ? {} : pressure);
+      if (duringConnect) f.atConnect = () => f.probe(pressure);
+      scheduler.probeFinished();
+      await settleTimers();
+      assert.equal(runs.length, 1);
+      assert.equal(f.sent.length, 0);
+      assert.equal(f.admission.snapshot().alignedStarts, 0);
+      assert.equal(f.admission.snapshot().probeWaits, 1);
+      scheduler.stop();
+    }
+  }
+});
+
+test("the scheduler never waits for a second credit, a rolling cap, stale signals or human work", async () => {
+  for (const problem of ["available", "cap", "pending", "stale", "handoff", "reply", "deferred", "unknown", "ceiling"]) {
+    const f = fixture();
+    const g = lifecycle(f);
+    f.advance(75);
+    if (problem !== "available") {
+      g.close();
+      g.reopen();
+    }
+    if (problem === "cap") f.admission.starts = Array(4).fill(f.time);
+    if (problem === "pending") { f.admission.beginProbe(); f.time += 1200; }
+    if (problem === "stale") f.time += 12_000;
+    if (problem === "handoff") f.admission.foreground.recentHandoff = () => true;
+    if (problem === "reply") f.foreground = "feishu-queue";
+    if (problem === "deferred") f.foreground = "feishu-deferred";
+    if (problem === "unknown") f.foreground = "feishu-unobserved";
+    if (problem === "ceiling") f.running = 36;
+    assert.equal(f.admission.probeWaitMs(5000), 0, problem);
+  }
+});
+
+test("a transient reply during connection permanently revokes the aligned batch", async () => {
+  const f = fixture();
+  const g = lifecycle(f);
+  f.advance(75);
+  g.close();
+  g.reopen();
+  const { scheduler } = scheduled(f);
+  f.atConnect = () => {
+    f.advance(5, { db: { foregroundBusy: true } });
+    f.advance(5);
+  };
+  g.fresh();
+  scheduler.probeFinished();
+  await settleTimers();
+  scheduler.stop();
+  assert.equal(f.sent.length, 0);
 });
