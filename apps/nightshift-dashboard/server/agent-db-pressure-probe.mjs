@@ -117,7 +117,7 @@ export function createAgentDbPressureProbe({
       const counts = classifyAgentDbLines(lines);
       lastReadAt = at;
       const foregroundBusy = trackForeground ? repliesInFlight(lines, at) || at < unobservedUntil : null;
-      if (trackForeground && at >= unobservedUntil) foreground?.observeJournal?.(lines, at);
+      if (trackForeground && at >= unobservedUntil) foreground?.observeJournal?.(lines, at, windowSeconds * 1000);
       const level = agentDbPressureLevel(counts, { slowAdmissionYellow });
       cached = {
         enabled: true,

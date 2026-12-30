@@ -34,9 +34,9 @@ export function createDeferredClaims() {
   let connection, query;
   let through = null;
   let lastInteraction = 0;
-  function observe(lines, at) {
+  function observe(lines, at, coverageMs = 120_000) {
     // Deliberately do not infer receipt success from missing journal history.
-    if (through !== null && (at < through || at - through > 120_000)) entries.clear();
+    if (through !== null && (at < through || at - through > coverageMs)) entries.clear();
     through = at;
     for (const [key, row] of entries) if (at - row.at >= MAX_AGE) entries.delete(key);
     for (const line of lines) {

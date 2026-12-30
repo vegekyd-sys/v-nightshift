@@ -237,3 +237,11 @@ test("deferred journal + DB ingress + real guard constrain an otherwise fully gr
   assert.equal(admission.snapshot().deferredStarts, 6);
   assert.equal(admission.snapshot().acceleratedStarts, 0);
 });
+
+test("a shorter configured journal window must not leave an unseen interval", async (t) => {
+  const f = setup(t);
+  assert.equal(await f.settle(), "feishu-deferred");
+  f.time += 60_000;
+  f.reader.observeJournal([], f.time, 30_000);
+  assert.equal(f.reader.read(), "feishu-queue");
+});
