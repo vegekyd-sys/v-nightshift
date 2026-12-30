@@ -67,13 +67,13 @@ Until 2026-12 the probe called `vlab.workers.status`, the Worker pool's status, 
 
 The production board once counted six running cards in their first 90 seconds. This was introduced after Agent DB lease contention interrupted replies in September. Codex starts work immediately. Card age says little about current writes. A card may be waiting for an external operation or may have already finished after a burst. The service ignores the old `NIGHTSHIFT_WARMUP_WINDOW_MS` and `NIGHTSHIFT_WARMUP_MAX_CARDS` settings. Leave existing drop-ins alone for rollback.
 
-* A green, recovered board may start one card, then earn one launch per 15 seconds and keep at most one. A sustained 60 seconds of quiet permits one per 10 seconds and at most two in a pass. Quiet requires heartbeat RTT below 500 ms, memory above the host reserve by another 5% of RAM, no slow Agent DB admissions, no harm ceiling and no evidence of foreground work.
+* Use the existing green probe credits and configured burst window. Send one native launch at a time and recheck after every receipt. A second or third start needs its own saved credit but no additional quiet interval. On recovery the first fresh probe still permits at most one.
 * At most four launches in a rolling 30 seconds and 24 in five minutes, including short jobs. These are safety bounds, not a target. On production restart, recover the recent Workboard runs from the indexed local DB91 state. No starts until a successful read. The normal Gateway, project, claim, lock and launch interval limits all apply.
-* Production (`NIGHTSHIFT_BOARD=nightshift`) reads only timestamps in the local Gateway's Feishu ingress queues, using indexed read-only statements without a busy wait. Pending or claimed entries stop launches. Hold through the first 15 seconds after adoption. The latest eight completions by arrival order and observed waits cover ordinary out-of-order finishes. Defer acceleration for two minutes after a handoff, plus the quiet interval. Unreadable ingress, host or lease data stops new starts. Other boards never consult production ingress and cannot accelerate.
-* The overlapping journal probe pairs Feishu dispatches with terminal timing records by session and dispatch time. Unmatched dispatches (up to two hours) and recent queued turns suppress acceleration. On restart or a gap, only the missing Feishu interval is read back, up to two hours. If that fails, remain at ordinary speed for two hours. Adoption is earlier than first push. The terminal log is later, so these signals cannot prove exactly when a person sees text. Validate actual receipt, first push and answer times separately.
+* Production (`NIGHTSHIFT_BOARD=nightshift`) reads only timestamps in the local Gateway's Feishu ingress queues, using indexed read-only statements without a busy wait. Pending or claimed entries stop launches. Hold through the first 15 seconds after adoption. The latest eight completions by arrival order and observed waits cover ordinary out-of-order finishes. Unreadable ingress, host or lease data stops new starts. Other boards never consult production ingress.
+* Journal evidence of ongoing replies still protects the optional wait for a fresh probe after an aborted idle check. A previous handoff or an unfinished reply alone no longer forces ordinary passes down to a single start. Pending ingress and the handoff hold always take precedence. The separate exception for confirmed same-session follow-ups retains its quiet interval and one launch per 30 seconds.
 * The serialized pass, each session model pin and the final send after connection readiness all check pressure. No new probe RPC is sent. A heartbeat older than 10 seconds, over the configured green latency, an outstanding probe at the green limit, or a lease sample older than 20 seconds prevents a start. A pass may shrink across projects, never grow. Charge only verified starts on receipt. A lost or malformed receipt holds the entire reservation and requires board reconciliation. No mutation is retried by the transport.
 
-`/api/health` reports `dispatchAdmission` with mode, pacing capacity, reason, rolling counts, requests, confirmed starts, fast starts, unconfirmed reservations and rechecks held. Check `dispatchPressure` for the independent target and green credits. `gateway` counts timed probe replies and those over 1 s since boot. `recentGateway` shows the most recent 180 timed replies in milliseconds, which can span an idle interval. Check errors and host holds separately. There is no probe stream while the board is idle.
+`/api/health` reports `dispatchAdmission` with mode, pacing capacity, reason, rolling counts, requests, confirmed starts, confirmed second and subsequent starts within a pass (`additionalStarts`), unconfirmed reservations and rechecks held. Check `dispatchPressure` for the independent target and green credits. `gateway` counts timed probe replies and those over 1 s since boot. `recentGateway` shows the most recent 180 timed replies in milliseconds, which can span an idle interval. Check errors and host holds separately. There is no probe stream while the board is idle.
 
 ### Start credits
 
@@ -83,7 +83,7 @@ On V (2026-11-26..12-03) that was about one start a minute. With 15-minute cards
 
 Green probes now save their starts, up to `NIGHTSHIFT_DISPATCH_START_CREDITS` (default 3), and the next pass uses them:
 - A start still needs a green probe.
-- The guard target, independent launch pacing and foreground protection still cap it.
+- The guard target, configured burst limit and foreground protection still cap it.
 - Any yellow, red, hold or gap in probing clears what was saved.
 
 Project limits and the queue are unchanged. `/api/health` reports the setting as `dispatchStartCredits`. In the original December start-credit replay (before launch pacing), more cards ran while cards waited: 17.8 → 21.8, and 17.5 → 20.9 with V-like brakes. No pass ever started past the guard's target.
@@ -106,7 +106,7 @@ Each brake decides on its own, so the service keeps a ledger of the time cards s
 | `feishu-queue`, `feishu-handoff` | foreground entry or handoff |
 | `feishu-unobserved`, `host-unobserved`, `agent-db-unobserved`, `start-history-unavailable` | unavailable or stale safety signals |
 | `stale-probe`, `late-probe`, `gateway-unavailable` | outdated or delayed pressure probe, disconnected or recovering transport |
-| `starts-30s`, `starts-5m`, `start-pacing` | rolling launch limits or pacing |
+| `starts-30s`, `starts-5m` | rolling launch limits |
 | `awaiting-probe` | the start a green probe allowed is spent; the next probe allows another |
 | `starting` | nothing held: starts were allowed |
 
