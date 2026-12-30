@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const MAX_AGE = 7_200_000;
 // Repeat both the pending and adoption tests in the snapshot used for
-// classification. Metadata only, capped at two index entries. Do not
+// classification. Metadata only. Read one beyond the eight-claim cap to detect overflow. Do not
 // parse a large, unsupported or encrypted envelope on the dispatch path.
 export const DEFERRED_CLAIM_SQL = `
   SELECT received_at, claimed_at, claim_token, attempts, lane_key,
@@ -27,7 +27,7 @@ export const DEFERRED_CLAIM_SQL = `
   WHERE queue_name=:queue AND status='claimed'
     AND NOT EXISTS (SELECT 1 FROM channel_ingress_events INDEXED BY idx_channel_ingress_pending
                     WHERE queue_name=:queue AND status='pending')
-  ORDER BY received_at LIMIT 2`;
+  ORDER BY received_at LIMIT 9`;
 
 export function createDeferredClaims() {
   const entries = new Map();
@@ -81,7 +81,10 @@ export function createDeferredClaims() {
         record.firstPushAtMs ||
         record.visibleAtMs ||
         record.runStartAtMs ||
+        typeof record.sessionKey !== "string" ||
+        !record.sessionKey ||
         typeof record.chatId !== "string" ||
+        !record.chatId ||
         ![sent, received, start, end].every(Number.isSafeInteger) ||
         !(
           sent <= received &&
@@ -98,7 +101,13 @@ export function createDeferredClaims() {
         row.invalid = true;
         continue;
       }
-      Object.assign(row, { done: time, sent, received, lane: digest("chat:" + record.chatId) });
+      Object.assign(row, {
+        done: time,
+        sent,
+        received,
+        lane: digest("chat:" + record.chatId),
+        session: digest(record.sessionKey),
+      });
     }
   }
   return {
@@ -110,35 +119,53 @@ export function createDeferredClaims() {
         connection = db;
       }
       const rows = query.all({ ":queue": queue });
-      if (rows.length !== 1) return null;
-      const item = rows[0];
-      if (
-        item.received_at !== received ||
-        item.attempts !== 0 ||
-        typeof item.claim_token !== "string" ||
-        !item.claim_token ||
-        typeof item.message_id !== "string" ||
-        typeof item.lane_key !== "string"
-      )
-        return null;
-      const row = entries.get(digest(item.message_id));
-      if (
-        !row?.done ||
-        row.invalid ||
-        row.queue !== queue ||
-        row.lane !== digest(item.lane_key) ||
-        row.sent > received ||
-        received > row.received ||
-        now - row.at >= MAX_AGE
-      )
-        return null;
-      const token = digest(item.claim_token);
-      // Refreshing a lease updates claimed_at. Only accept the *original*
-      // incarnation at first sight, and keep fencing it by token thereafter.
-      if (!row.token && !(received <= item.claimed_at && item.claimed_at <= row.at)) return null;
-      row.token ??= token;
-      if (row.token !== token) return null;
-      return { token, lastInteraction: Math.max(lastInteraction, row.done, item.adopted ?? 0) };
+      if (!rows.length || rows.length > 8 || rows[0].received_at !== received) return null;
+
+      // A conversation can have several follow-ups to the very same turn.
+      // The entire set must belong to one account, lane AND session. Every
+      // claim needs independent evidence, not just the first in the index.
+      let session,
+        lane,
+        interaction = lastInteraction;
+      const tokens = new Set(),
+        messages = new Set();
+      for (const item of rows) {
+        if (
+          item.attempts !== 0 ||
+          typeof item.claim_token !== "string" ||
+          !item.claim_token ||
+          typeof item.message_id !== "string" ||
+          typeof item.lane_key !== "string"
+        )
+          return null;
+        const key = digest(item.message_id);
+        const row = entries.get(key);
+        if (
+          !row?.done ||
+          row.invalid ||
+          row.queue !== queue ||
+          row.lane !== digest(item.lane_key) ||
+          row.sent > item.received_at ||
+          item.received_at > row.received ||
+          now - row.at >= MAX_AGE
+        )
+          return null;
+        session ??= row.session;
+        lane ??= row.lane;
+        const token = digest(item.claim_token);
+        if (session !== row.session || lane !== row.lane || tokens.has(token) || messages.has(key)) return null;
+        // Refreshing a lease updates claimed_at. Only accept the original
+        // incarnation at first sight, and keep fencing it by token thereafter.
+        if (!row.token && !(item.received_at <= item.claimed_at && item.claimed_at <= row.at)) return null;
+        row.token ??= token;
+        if (row.token !== token) return null;
+        messages.add(key);
+        tokens.add(token);
+        interaction = Math.max(interaction, row.done, item.adopted ?? 0);
+      }
+      // A partial handoff or a new claim must protect the foreground again,
+      // even when the adopted record falls outside the eight newest arrivals.
+      return { token: digest([...tokens].sort().join(":")), lastInteraction: interaction };
     },
   };
 }
