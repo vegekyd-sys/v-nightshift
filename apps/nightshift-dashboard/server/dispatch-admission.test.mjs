@@ -31,7 +31,7 @@ function fixture(history = []) {
       error,
       latencyMs: ms,
       agentDbPressure: { at, level: "green", foregroundBusy: false, slowAdmissions: 0, ...db },
-      hostPressure: { at, enabled: true, availableMiB: 24000, admissionReserveMiB: 12500, totalMiB: 64000, ...host },
+      hostPressure: { at, enabled: true, ioFullAvg10: 0, swapOutPagesPerSecond: 0, availableMiB: 24000, admissionReserveMiB: 12500, totalMiB: 64000, ...host },
     });
     admission.observe(pressure);
     return pressure;
@@ -297,5 +297,72 @@ test("probe jitter must not throw away part of a full pacing interval", async ()
     f.time += elapsed;
     f.probe();
   }
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+});
+
+test("a deferred follow-up requires a quiet minute then permits one start per 30s, never fast", async () => {
+  const f = fixture();
+  f.advance(75);
+  f.foreground = "feishu-deferred";
+  f.advance(60);
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.admission.endPass();
+  f.advance(5);
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+  assert.equal((await f.launch()).started.length, 1);
+  f.admission.endPass();
+  f.advance(25);
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.admission.endPass();
+  f.advance(5);
+  assert.equal(f.admission.beginPass().availableStarts, 1);
+  f.atConnect = () => {
+    f.foreground = "feishu-queue";
+  };
+  assert.equal((await f.launch()).started.length, 0);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.admission.snapshot().deferredStarts, 1);
+  assert.equal(f.admission.snapshot().acceleratedStarts, 0);
+});
+
+test("a qualified deferred turn cannot use a healthy board's credits or bypass weak pressure", () => {
+  for (const weak of [
+    { ms: 500 },
+    { host: { availableMiB: 14000 } },
+    { host: { ioFullAvg10: 13 } },
+    { db: { slowAdmissions: 1 } },
+  ]) {
+    const f = fixture();
+    f.advance(75);
+    assert.equal(f.admission.beginPass().availableStarts, 2);
+    f.foreground = "feishu-deferred";
+    assert.equal(f.admission.reserve(2), null);
+    f.admission.endPass();
+    f.advance(75);
+    assert.equal(f.admission.beginPass().availableStarts, 1);
+    f.probe(weak);
+    assert.equal(f.admission.reserve(1), null);
+    f.admission.endPass();
+    f.advance(30);
+    assert.equal(f.admission.beginPass().availableStarts, 0);
+  }
+});
+
+test("a deferred launch waits a full 30s from its receipt, including an RPC between probes", () => {
+  const f = fixture();
+  f.foreground = "feishu-deferred";
+  f.advance(65, { db: { foregroundBusy: true } });
+  const budget = f.admission.beginPass();
+  assert.equal(budget.availableStarts, 1);
+  const pending = f.admission.reserve(1);
+  f.time += 1200;
+  pending.settle(1);
+  f.admission.endPass();
+  f.time += 3800;
+  f.probe();
+  f.advance(25);
+  assert.equal(f.admission.beginPass().availableStarts, 0);
+  f.admission.endPass();
+  f.advance(5);
   assert.equal(f.admission.beginPass().availableStarts, 1);
 });

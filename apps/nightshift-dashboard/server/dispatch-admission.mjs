@@ -21,6 +21,7 @@ export class DispatchAdmission {
     this.sent = 0;
     this.started = 0;
     this.acceleratedStarts = 0;
+    this.deferredStarts = 0;
     this.unconfirmed = 0;
     this.rechecksHeld = 0;
     this.latencies = [];
@@ -53,7 +54,8 @@ export class DispatchAdmission {
       if (this.latencies.length > 180) this.latencies.shift();
     }
     const reason = this.blocker(pressure);
-    if (reason) return this.invalidate(reason);
+    const deferred = reason === "feishu-deferred";
+    if (reason && !deferred) return this.invalidate(reason);
     if (!this.restored) {
       const history = this.foreground.recentStarts();
       if (!history) return this.invalidate("start-history-unavailable");
@@ -61,6 +63,21 @@ export class DispatchAdmission {
       this.restored = true;
     }
     if (gap < 0 || gap > this.guard.probeMaxAgeMs) this.invalidate("probe-gap");
+    if (deferred) {
+      // A confirmed same-session follow-up is still foreground work. After
+      // two minutes without fresh arrivals require another quiet minute,
+      // then debit one launch per 30 s. Never carry fast credits into it.
+      if (this.mode !== "deferred") {
+        this.invalidate("feishu-queue");
+        this.mode = "deferred";
+        this.quietSince = at;
+      }
+      if (at - this.quietSince < 60_000) return;
+      this.balance = this.reason ? 1 : Math.min(1, this.balance + gap / 30_000);
+      this.reason = null;
+      return;
+    }
+    if (this.mode === "deferred") this.invalidate("feishu-handoff");
     const host = pressure.hostPressure;
     const db = pressure.agentDbPressure;
     const quiet =
@@ -98,7 +115,7 @@ export class DispatchAdmission {
     // Measure freshness AFTER the last synchronous SQLite lookup too.
     if (this.requireSignals && !this.foreground) return "feishu-unobserved";
     const foreground = this.foreground?.read();
-    if (foreground) return foreground;
+    if (foreground && foreground !== "feishu-deferred") return foreground;
     const at = this.now();
     const age = at - Date.parse(sample.at);
     if (!(age >= 0 && age <= this.guard.probeMaxAgeMs)) return "stale-probe";
@@ -115,6 +132,14 @@ export class DispatchAdmission {
       )
         return "host-unobserved";
     }
+    if (foreground === "feishu-deferred") {
+      const { hostPressure: host, agentDbPressure: db } = pressure;
+      if (!(sample.latencyMs < 500 && pressure.harmCeiling === null &&
+          db?.slowAdmissions === 0 && typeof db.foregroundBusy === "boolean" &&
+          host?.availableMiB > host.admissionReserveMiB + host.totalMiB * 0.05 &&
+          host.ioFullAvg10 < 10 && host.swapOutPagesPerSecond === 0)) return "feishu-queue";
+      return foreground;
+    }
     return null;
   }
 
@@ -123,9 +148,10 @@ export class DispatchAdmission {
     const last30s = this.starts.filter((t) => at - t < 30_000).length;
     const last5m = this.starts.length;
     const credits = Math.floor(this.balance + 1e-9);
+    const rollingLimit = this.mode === "deferred" ? 1 : 4;
     const reason =
-      this.reason ?? (last30s >= 4 ? "starts-30s" : last5m >= 24 ? "starts-5m" : credits === 0 ? "start-pacing" : null);
-    return { last30s, last5m, available: reason ? 0 : Math.min(credits, 4 - last30s, 24 - last5m), reason };
+      this.reason ?? (last30s >= rollingLimit ? "starts-30s" : last5m >= 24 ? "starts-5m" : credits === 0 ? "start-pacing" : null);
+    return { last30s, last5m, available: reason ? 0 : Math.min(credits, rollingLimit - last30s, 24 - last5m), reason };
   }
 
   beginPass() {
@@ -147,7 +173,9 @@ export class DispatchAdmission {
     const running = Math.max(this.pass.running, this.running());
     this.pass.running = running;
     const pressure = this.guard.snapshot(running);
-    const reason = !this.ready() ? "gateway-unavailable" : this.blocker(pressure);
+    let reason = !this.ready() ? "gateway-unavailable" : this.blocker(pressure);
+    if (reason === "feishu-deferred" && this.mode === "deferred") reason = null;
+    else if (!reason && this.mode === "deferred") reason = "feishu-handoff";
     if (reason) {
       this.rechecksHeld++;
       this.invalidate(reason);
@@ -169,6 +197,7 @@ export class DispatchAdmission {
     if (!starts) return null;
     const pass = this.pass;
     const accelerated = this.mode === "fast";
+    const deferred = this.mode === "deferred";
     pass.charged += starts;
     this.sent++;
     return {
@@ -182,6 +211,7 @@ export class DispatchAdmission {
           pass.charged -= starts - confirmed;
           this.started += confirmed;
           if (accelerated) this.acceleratedStarts += confirmed;
+          if (deferred) this.deferredStarts += confirmed;
         }
         pass.running += charged;
         this.guard.consumeStarts(charged);
@@ -200,6 +230,7 @@ export class DispatchAdmission {
       sent: this.sent,
       started: this.started,
       acceleratedStarts: this.acceleratedStarts,
+      deferredStarts: this.deferredStarts,
       unconfirmed: this.unconfirmed,
       rechecksHeld: this.rechecksHeld,
       gateway: { samples: this.probes, overOneSecond: this.overOneSecond },
